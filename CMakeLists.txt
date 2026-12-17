@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 option(ENABLE_DEBUG_OUTPUT "Print debug messages" OFF)
+option(ENABLE_CC310 "Use ARM CryptoCell CC310 hardware acceleration" ON)
 
 project(canokey-nrf52 C ASM)
 set(TARGET canokey)
@@ -51,6 +52,9 @@ include(${BASE_DIR}/nrf_sdk/nRF5_SDK.cmake)
 file(GLOB SRCS
     "${BASE_DIR}/src/*.c"
 )
+if(NOT ENABLE_CC310)
+    list(FILTER SRCS EXCLUDE REGEX "/cc310\\.c$")
+endif()
 
 set(SOURCES
     ${NRF5_SDK_SOURCES}
@@ -63,6 +67,9 @@ add_executable(${TARGET} ${SOURCES})
 target_include_directories(${TARGET} PRIVATE ${NRF5_SDK_INCLUDES})
 target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/config)
+if(ENABLE_CC310)
+    target_compile_definitions(${TARGET} PRIVATE ENABLE_CC310=1 DX_CC_TEE)
+endif()
 
 # nrf sdk binary libraries
 target_link_libraries(${TARGET} PRIVATE ${NRF5_SDK_LIBRARIES})

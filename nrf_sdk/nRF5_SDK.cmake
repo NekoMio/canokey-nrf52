@@ -132,3 +132,12 @@ set(NRF5_SDK_INCLUDES
 set(NRF5_SDK_LIBRARIES
     ${NRF5_SDK_DIR}/components/nfc/t2t_lib/nfc_t2t_lib_gcc.a
 )
+
+if(ENABLE_CC310)
+    list(APPEND NRF5_SDK_INCLUDES
+        ${NRF5_SDK_DIR}/external/nrf_cc310/include
+    )
+    list(APPEND NRF5_SDK_LIBRARIES
+        ${NRF5_SDK_DIR}/external/nrf_cc310/lib/cortex-m4/hard-float/libnrf_cc310_0.9.13.a
+    )
+endif()

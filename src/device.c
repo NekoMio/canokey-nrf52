@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <board.h>
 #include <boards.h>
+#ifdef ENABLE_CC310
+#include <cc310.h>
+#endif
 #include <device.h>
 #include <mbedtls/platform.h>
 #include <nrf_rng.h>
@@ -125,9 +128,10 @@ void timer_timeout_handler(nrf_timer_event_t event_type, void *p_context) {
     if (callback) callback();
 }
 
-// Only main-loop crypto consumes the RNG. Keep it running across a full
-// request, with hardware bias correction enabled by board_init().
-void random_buffer(uint8_t *buf, size_t len) {
+// Only main-loop crypto consumes the RNG. Prefer CC310's NIST CTR-DRBG
+// (seeded from CC310's TRNG) when enabled; keep NRF_RNG with hardware bias
+// correction as fallback when CC310 is disabled, uninitialized, or in IRQ.
+static void nrf_rng_random_buffer(uint8_t *buf, size_t len) {
     nrf_rng_event_clear(NRF_RNG_EVENT_VALRDY);
     nrf_rng_task_trigger(NRF_RNG_TASK_START);
     while (len--) {
@@ -136,6 +140,14 @@ void random_buffer(uint8_t *buf, size_t len) {
         nrf_rng_event_clear(NRF_RNG_EVENT_VALRDY);
     }
     nrf_rng_task_trigger(NRF_RNG_TASK_STOP);
+}
+
+void random_buffer(uint8_t *buf, size_t len) {
+    if (len == 0) return;
+#ifdef ENABLE_CC310
+    if (__get_IPSR() == 0 && cc310_random_bytes(buf, len)) return;
+#endif
+    nrf_rng_random_buffer(buf, len);
 }
 
 uint32_t random32(void) {

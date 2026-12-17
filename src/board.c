@@ -25,6 +25,9 @@
 
 #include <board.h>
 #include <device.h>
+#ifdef ENABLE_CC310
+#include <cc310.h>
+#endif
 
 #include "boards.h"
 #include "nrf_clock.h"
@@ -103,6 +106,10 @@ void board_init(void) {
 
     const nrfx_power_config_t pwr_cfg = {0};
     APP_ERROR_CHECK(nrfx_power_init(&pwr_cfg));
+
+#ifdef ENABLE_CC310
+    cc310_init();
+#endif
 }
 
 //--------------------------------------------------------------------+
