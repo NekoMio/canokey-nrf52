@@ -63,6 +63,12 @@ void board_init(void) {
     while (!nrf_drv_clock_hfclk_is_running()) {}
     nrf_rng_error_correction_enable();
 
+#ifdef ENABLE_CC310
+    // CRYS_RndInit samples the CryptoCell TRNG; do it before SysTick and
+    // application timers start interrupting the sampling loop.
+    cc310_init();
+#endif
+
     // LED & buttons
     bsp_board_init(BSP_INIT_LEDS | BSP_INIT_BUTTONS);
 
@@ -106,10 +112,6 @@ void board_init(void) {
 
     const nrfx_power_config_t pwr_cfg = {0};
     APP_ERROR_CHECK(nrfx_power_init(&pwr_cfg));
-
-#ifdef ENABLE_CC310
-    cc310_init();
-#endif
 }
 
 //--------------------------------------------------------------------+

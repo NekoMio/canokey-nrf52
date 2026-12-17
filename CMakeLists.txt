@@ -86,6 +86,9 @@ endif()
 
 # nrf sdk binary libraries
 target_link_libraries(${TARGET} PRIVATE ${NRF5_SDK_LIBRARIES})
+# Admin READ_FLASH_USAGE returns total KiB in one byte; clamp the 256 KiB
+# LittleFS partition so it does not wrap to 0 in clients.
+target_link_options(${TARGET} PRIVATE -Wl,--wrap=get_fs_size)
 
 # Use Core's USB stack with the SDK's nrfx USBD driver. No external NFC chip.
 set(ENABLE_NFC 0)

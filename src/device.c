@@ -24,8 +24,11 @@ uint32_t device_get_tick(void) {
 
 void device_delay(int ms) {
     uint32_t start_ms = device_get_tick();
+    // WFE stops the CPU clock on nRF52, which stalls SysTick; a call meant to
+    // sleep 1 ms then stretches to hundreds of milliseconds (each USB HID
+    // continuation packet waits in wait_ep_idle). Spin so SysTick keeps running.
     while (ms > 0 && device_get_tick() - start_ms < (uint32_t)ms) {
-        __WFE();
+        __NOP();
     }
 }
 

@@ -58,13 +58,38 @@ int admin_vendor_hw_sn(const CAPDU *capdu, RAPDU *rapdu) {
 int admin_vendor_version(const CAPDU *capdu, RAPDU *rapdu) {
   UNUSED(capdu);
 
-  size_t len = strlen(GIT_REV);
-  memcpy(RDATA, GIT_REV, len);
-  memcpy(RDATA + len, "-O", 2);
-  LL = len + 2;
+  // Clients select Core protocol capabilities from this version string.
+  // This port tracks canokey-core dev after 3.0.3, which exposes the 3.1.0
+  // Admin/config contract. Keep the port Git revision as the build suffix.
+  static const char base[] = "3.1.0+";
+  size_t base_len = sizeof(base) - 1;
+  size_t rev_len = strlen(GIT_REV);
+  memcpy(RDATA, base, base_len);
+  memcpy(RDATA + base_len, GIT_REV, rev_len);
+  LL = base_len + rev_len;
   if (LL > LE) LL = LE;
 
   return 0;
+}
+
+int admin_vendor_nfc_enable(const CAPDU *capdu, RAPDU *rapdu, bool pin_validated) {
+  UNUSED(rapdu);
+
+  if (P1 == 0x00) {
+    // Read NFC switch state. This port has no NFC hardware.
+    if (P2 != 0x00 || LC != 0) EXCEPT(SW_WRONG_P1P2);
+    if (LE < 1) EXCEPT(SW_WRONG_LENGTH);
+    RDATA[0] = 0;
+    LL = 1;
+    return 0;
+  }
+  if (P1 == 0x01) {
+    if (!pin_validated) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+    if (LC != 0 || P2 > 1) EXCEPT(SW_WRONG_P1P2);
+    if (P2 != 0) EXCEPT(SW_CONDITIONS_NOT_SATISFIED);
+    return 0;
+  }
+  EXCEPT(SW_WRONG_P1P2);
 }
 
 int admin_vendor_specific(const CAPDU *capdu, RAPDU *rapdu) {
