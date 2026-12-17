@@ -3,6 +3,50 @@
 #include "../src/cc310.c"
 #include <assert.h>
 #include <nrf_entropy.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static enum { OK, SETUP_ERROR, UPDATE_ERROR, FINISH_ERROR, SHORT_RESULT } fault;
+psa_status_t __real_psa_hash_setup(psa_hash_operation_t *, psa_algorithm_t);
+psa_status_t __real_psa_hash_update(psa_hash_operation_t *, const uint8_t *, size_t);
+psa_status_t __real_psa_hash_finish(psa_hash_operation_t *, uint8_t *, size_t, size_t *);
+psa_status_t __wrap_psa_hash_setup(psa_hash_operation_t *op, psa_algorithm_t alg) {
+    return fault == SETUP_ERROR ? PSA_ERROR_HARDWARE_FAILURE : __real_psa_hash_setup(op, alg);
+}
+psa_status_t __wrap_psa_hash_update(psa_hash_operation_t *op, const uint8_t *data, size_t len) {
+    return fault == UPDATE_ERROR ? PSA_ERROR_HARDWARE_FAILURE : __real_psa_hash_update(op, data, len);
+}
+psa_status_t __wrap_psa_hash_finish(psa_hash_operation_t *op, uint8_t *out, size_t len, size_t *written) {
+    if (fault == FINISH_ERROR) return PSA_ERROR_HARDWARE_FAILURE;
+    psa_status_t rc = __real_psa_hash_finish(op, out, len, written);
+    if (fault == SHORT_RESULT && rc == PSA_SUCCESS) --*written;
+    return rc;
+}
+
+static void test_sha(void) {
+    void (*hash[])(const uint8_t *, size_t, uint8_t *) = {sha1_raw, sha256_raw, sha512_raw};
+    const psa_algorithm_t alg[] = {PSA_ALG_SHA_1, PSA_ALG_SHA_256, PSA_ALG_SHA_512};
+    uint8_t out[64], ref[64], msg[] = {1, 2, 3};
+    size_t written;
+    for (unsigned i = 0; i < 3; ++i) {
+        hash[i](msg, sizeof(msg), out);
+        assert(psa_hash_compute(alg[i], msg, sizeof(msg), ref, sizeof(ref), &written) == PSA_SUCCESS);
+        assert(!memcmp(out, ref, written));
+        for (int f = SETUP_ERROR; f <= SHORT_RESULT; ++f) {
+            pid_t child = fork();
+            assert(child >= 0);
+            if (!child) {
+                fault = f;
+                hash[i](msg, sizeof(msg), out);
+                _exit(0); // A silent return must fail this test.
+            }
+            int status;
+            assert(waitpid(child, &status, 0) == child);
+            assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+        }
+    }
+}
 
 static bool fail_mul, fail_random;
 typedef int (*rng_fn)(void *, unsigned char *, size_t);
@@ -59,6 +103,7 @@ static void test_ecc(void) {
 }
 
 int main(void) {
+    test_sha();
     test_ecc();
     rsa_key_t key = {0};
     assert(rsa_generate_key(&key, 4112) < 0 && rsa_generate_key(&key, 2049) < 0);

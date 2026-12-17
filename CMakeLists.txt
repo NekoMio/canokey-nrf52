@@ -49,7 +49,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(${BASE_DIR}/nrf_sdk/nRF5_SDK.cmake)
 
-file(GLOB SRCS
+file(GLOB SRCS CONFIGURE_DEPENDS
     "${BASE_DIR}/src/*.c"
 )
 # cc310.c also supplies checked software ECC hooks when acceleration is off.
@@ -59,7 +59,19 @@ set(SOURCES
     ${SRCS}
 )
 
+option(CC310_RSA4096_KAT "Build standalone RSA-4096 self-test instead of authenticator firmware" OFF)
+if(CC310_RSA4096_KAT)
+    if(NOT ENABLE_CC310)
+        message(FATAL_ERROR "RSA-4096 hardware self-test requires ENABLE_CC310")
+    endif()
+    message(WARNING "Self-test ONLY: no USB or authenticator functionality")
+    list(FILTER SOURCES EXCLUDE REGEX "/src/main\\.c$")
+    list(APPEND SOURCES tests/rsa4096_main.c)
+endif()
 add_executable(${TARGET} ${SOURCES})
+if(CC310_RSA4096_KAT)
+    target_compile_definitions(${TARGET} PRIVATE CC310_RSA4096_KAT=1)
+endif()
 
 # Include dirs
 target_include_directories(${TARGET} PRIVATE ${NRF5_SDK_INCLUDES})

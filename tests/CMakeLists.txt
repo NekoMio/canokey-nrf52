@@ -30,7 +30,8 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME storage COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/provision_test.py $<TARGET_FILE:storage>)
 set_tests_properties(storage PROPERTIES TIMEOUT 30)
 
-add_executable(crypto_failures crypto_failures.c)
+add_executable(crypto_failures crypto_failures.c ../src/sha_checked.c)
+target_link_options(crypto_failures PRIVATE -Wl,--wrap=psa_hash_setup,--wrap=psa_hash_update,--wrap=psa_hash_finish)
 target_include_directories(crypto_failures PRIVATE ../include mocks)
 target_link_libraries(crypto_failures PRIVATE canokey-core)
 target_compile_options(crypto_failures PRIVATE -UNDEBUG)
@@ -42,7 +43,7 @@ set(cc310_headers ${CMAKE_CURRENT_SOURCE_DIR}/../nrf_sdk/nRF5_SDK_17.1.0_ddde560
 if(EXISTS "${cc310_headers}/crys_hash.h")
     # Drop unrelated ECC entry points and their hardware-only dependencies.
     target_compile_options(canokey-crypto PRIVATE -ffunction-sections)
-    add_executable(cc310_test cc310_test.c)
+    add_executable(cc310_test cc310_test.c ../src/sha_checked.c)
     target_include_directories(cc310_test PRIVATE ../include ${cc310_headers})
     target_compile_definitions(cc310_test PRIVATE DX_CC_TEE ENABLE_CC310=1)
     target_compile_options(cc310_test PRIVATE -UNDEBUG -fno-strict-aliasing -ffunction-sections -fdata-sections)

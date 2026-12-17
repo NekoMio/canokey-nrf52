@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Include the port to control readiness and inspect the private workspaces.
+#define CC310_RSA4096_KAT 1
 #include "../src/cc310.c"
 #include <assert.h>
 #include <hmac.h>
@@ -207,15 +208,102 @@ static void test_ecdh(void) {
     }
 }
 
+static unsigned next_byte, overflows, reseeds;
+static bool fail_reseed;
+CRYSError_t CRYS_RND_Reseeding(void *state, CRYS_RND_WorkBuff_t *scratch) {
+    assert(state == &rnd_state && scratch != &cc310_work.rnd_work);
+    memset(scratch, 0xcc, sizeof(*scratch));
+    ++reseeds;
+    return fail_reseed ? 1 : CRYS_OK;
+}
+CRYSError_t CRYS_RND_GenerateVector(void *state, uint16_t len, uint8_t *out) {
+    assert(state == &rnd_state && len == 1);
+    if (overflows) {
+        --overflows;
+        return CRYS_RND_RESEED_COUNTER_OVERFLOW_ERROR;
+    }
+    if (next_byte > 255) return 1;
+    *out = (uint8_t)next_byte++;
+    return CRYS_OK;
+}
+
+static void test_reseed(void) {
+    uint8_t out;
+    overflows = 1;
+    assert(cc310_random_bytes(&out, 1) && reseeds == 1 && !cc310_busy);
+    memset(&cc310_work, 0x5a, sizeof(cc310_work));
+    cc310_busy = true;
+    overflows = 1;
+    assert(mr_rng(&rnd_state, &out, 1) == 0 && reseeds == 2);
+    overflows = 2;
+    assert(cc310_rng(&rnd_state, 1, &out) == CRYS_RND_RESEED_COUNTER_OVERFLOW_ERROR && reseeds == 3);
+    overflows = 1;
+    fail_reseed = true;
+    assert(mr_rng(&rnd_state, &out, 1) != 0 && reseeds == 4 && next_byte == 2);
+    for (size_t i = 0; i < sizeof(cc310_work); ++i) assert(((uint8_t *)&cc310_work)[i] == 0x5a);
+    memzero(&cc310_work, sizeof(cc310_work));
+    fail_reseed = cc310_busy = false;
+    next_byte = 0;
+}
+
+static void test_mr_bases(void) {
+    mbedtls_mpi x, bound;
+    mbedtls_mpi_init(&x);
+    mbedtls_mpi_init(&bound);
+    assert(mbedtls_mpi_lset(&bound, 250) == 0); // P = 251
+    uint8_t out;
+    for (unsigned expected = 2; expected <= 249; ++expected) {
+        assert(mr_sample_base(&x, &bound, &out, 1) == 0 && out == expected);
+    }
+    // Reject 250..255, then propagate the RNG failure.
+    assert(mr_sample_base(&x, &bound, &out, 1) != 0 && next_byte == 256);
+    mbedtls_mpi_free(&bound);
+    mbedtls_mpi_free(&x);
+}
+
 static unsigned rsa_calls;
+static enum { RSA_FAIL_BUILD, RSA_OK, RSA_BAD_RESULT, RSA_FAIL_SECOND } rsa_mode;
+static mbedtls_mpi mock_mod, mock_exp;
 CRYSError_t CRYS_RSA_Build_PrivKey(CRYS_RSAUserPrivKey_t *priv, uint8_t *d, uint16_t dl,
                                     uint8_t *e, uint16_t el, uint8_t *n, uint16_t nl) {
     ++rsa_calls;
-    return 1; // Force checked software fallback.
+    if (rsa_mode == RSA_FAIL_BUILD) return 1;
+    assert(cc310_busy && nl == 256 && dl <= nl && el == 3);
+    assert(!memcmp(n, rsa_calls == 1 ? kat_key.p : kat_key.q, nl));
+    assert(mbedtls_mpi_read_binary(&mock_mod, n, nl) == 0);
+    assert(mbedtls_mpi_read_binary(&mock_exp, d, dl) == 0);
+    return CRYS_OK;
 }
 CRYSError_t CRYS_RSA_PRIM_Decrypt(CRYS_RSAUserPrivKey_t *priv, CRYS_RSAPrimeData_t *tmp,
                                  uint8_t *in, uint16_t len, uint8_t *out) {
-    abort();
+    assert(cc310_busy && len == 256);
+    if (rsa_mode == RSA_FAIL_SECOND && rsa_calls == 2) return 1;
+    mbedtls_mpi base, result;
+    mbedtls_mpi_init(&base);
+    mbedtls_mpi_init(&result);
+    assert(mbedtls_mpi_read_binary(&base, in, len) == 0);
+    assert(mbedtls_mpi_exp_mod(&result, &base, &mock_exp, &mock_mod, NULL) == 0);
+    assert(mbedtls_mpi_write_binary(&result, out, len) == 0);
+    mbedtls_mpi_free(&base);
+    mbedtls_mpi_free(&result);
+    if (rsa_mode == RSA_BAD_RESULT && rsa_calls == 2) out[len - 1] ^= 1;
+    return CRYS_OK;
+}
+
+static void test_rsa4096(void) {
+    mbedtls_mpi_init(&mock_mod);
+    mbedtls_mpi_init(&mock_exp);
+    rsa_mode = RSA_OK;
+    rsa_calls = 0;
+    assert(cc310_rsa4096_kat() && rsa_calls == 2);
+    rsa_mode = RSA_BAD_RESULT;
+    rsa_calls = 0;
+    assert(!cc310_rsa4096_kat() && kat_hw_ops == 2 && !kat_sw_ops);
+    rsa_mode = RSA_FAIL_SECOND;
+    rsa_calls = 0;
+    assert(!cc310_rsa4096_kat() && kat_hw_ops == 1 && kat_sw_ops == 1);
+    mbedtls_mpi_free(&mock_mod);
+    mbedtls_mpi_free(&mock_exp);
 }
 
 static void test_rsa(void) {
@@ -238,7 +326,10 @@ static void test_rsa(void) {
 
 int main(void) {
     cc310_ready = true;
+    test_reseed();
+    test_mr_bases();
     test_rsa();
+    test_rsa4096();
     test_sm2();
     test_hash();
     test_aes(AES_MODE_ECB, AES_OP_ENCRYPT);

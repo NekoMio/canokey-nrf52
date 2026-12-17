@@ -6,6 +6,9 @@
 #include <stdint.h>
 
 void cc310_init(void);
+#ifdef CC310_RSA4096_KAT
+bool cc310_rsa4096_kat(void);
+#endif
 bool cc310_random_bytes(uint8_t *buf, size_t len);
 
 // For applets consuming only PRIVATE_KEY_LENGTH[type] bytes, not a full point.

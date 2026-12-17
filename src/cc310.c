@@ -101,8 +101,21 @@ static union {
 /* Initialization and RNG helper                                              */
 /* ========================================================================== */
 
+// RSA/ECC callbacks and Miller-Rabin can request entropy while cc310_work
+// holds live keys. Never alias that union. Reserve scratch only on overflow.
+static __attribute__((noinline)) CRYSError_t cc310_reseed(void *state) {
+    CRYS_RND_WorkBuff_t scratch;
+    CRYSError_t err = CRYS_RND_Reseeding(state, &scratch);
+    memzero(&scratch, sizeof(scratch));
+    return err;
+}
+
 static uint32_t cc310_rng(void *state, uint16_t size, uint8_t *out) {
-    return CRYS_RND_GenerateVector(state, size, out);
+    CRYSError_t err = CRYS_RND_GenerateVector(state, size, out);
+    if (err != CRYS_RND_RESEED_COUNTER_OVERFLOW_ERROR) return err;
+    err = cc310_reseed(state);
+    if (err != CRYS_OK) return err;
+    return CRYS_RND_GenerateVector(state, size, out); // at most one retry
 }
 
 bool cc310_random_bytes(uint8_t *buf, size_t len) {
@@ -113,14 +126,7 @@ bool cc310_random_bytes(uint8_t *buf, size_t len) {
     bool ok = true;
     while (len > 0) {
         uint16_t chunk = len > 1024u ? 1024u : (uint16_t)len;
-        CRYSError_t err = CRYS_RND_GenerateVector(&rnd_state, chunk, buf);
-        if (err == CRYS_RND_RESEED_COUNTER_OVERFLOW_ERROR) {
-            err = CRYS_RND_Reseeding(&rnd_state, &cc310_work.rnd_work);
-            memzero(&cc310_work.rnd_work, sizeof(cc310_work.rnd_work));
-            if (err == CRYS_OK) {
-                err = CRYS_RND_GenerateVector(&rnd_state, chunk, buf);
-            }
-        }
+        CRYSError_t err = cc310_rng(&rnd_state, chunk, buf);
         if (err != CRYS_OK) {
             ok = false;
             break;
@@ -517,7 +523,14 @@ cleanup:
     return ret;
 }
 
+#ifdef CC310_RSA4096_KAT
+static unsigned kat_hw_ops, kat_sw_ops;
+#endif
+
 static int sw_rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
+#ifdef CC310_RSA4096_KAT
+    ++kat_sw_ops;
+#endif
     if (!key || !input || !output || !key->nbits || key->nbits > RSA_N_BIT_MAX || key->nbits % 16 != 0) return -1;
     int ret = -1;
     const size_t pq_len = key->nbits / 16;
@@ -920,6 +933,18 @@ static uint32_t bytes_mod_u32(const uint8_t *buf, size_t len, uint32_t mod) {
     return r;
 }
 
+// Use the same bounded reseed policy as the SDK callbacks.
+static int mr_rng(void *state, unsigned char *out, size_t len) {
+    if (len > UINT16_MAX) return -1;
+    return cc310_rng(state, (uint16_t)len, out) == CRYS_OK ? 0 : -1;
+}
+
+static int mr_sample_base(mbedtls_mpi *base, const mbedtls_mpi *p_minus_one, uint8_t *out, size_t len) {
+    // mbedtls_mpi_random uses rejection sampling with an exclusive upper bound.
+    if (mbedtls_mpi_random(base, 2, p_minus_one, mr_rng, &rnd_state) != 0) return -1;
+    return mbedtls_mpi_write_binary(base, out, len);
+}
+
 /*
  * Run RSA_MR_ROUNDS Miller-Rabin rounds on an odd candidate P of pq_len bytes
  * (192 for RSA-3072, 256 for RSA-4096; MSB=1). Uses CC310's unblinded RSAEP
@@ -968,17 +993,9 @@ static bool cc310_miller_rabin(const mbedtls_mpi *P, size_t pq_len, bool *hw_ok)
     }
 
     for (unsigned round = 0; round < RSA_MR_ROUNDS; ++round) {
-        if (round == 0) {
-            memset(base_ram, 0, pq_len);
-            base_ram[pq_len - 1] = 2;
-        } else {
-            /* Random base in [2, 2^(pq_bits - 1) - 1], guaranteed < P - 2. */
-            if (CRYS_RND_GenerateVector(&rnd_state, (uint16_t)pq_len, base_ram) != CRYS_OK) {
-                *hw_ok = false;
-                goto cleanup_cc310;
-            }
-            base_ram[0] &= 0x7Fu;
-            base_ram[pq_len - 1] |= 0x02u;
+        if (mr_sample_base(&X, &P1, base_ram, pq_len) != 0) {
+            *hw_ok = false;
+            goto cleanup_cc310;
         }
 
         err = CRYS_RSA_PRIM_Encrypt(&cc310_work.rsa.pub,
@@ -1267,6 +1284,9 @@ static CRYSError_t cc310_crt_modexp(const uint8_t *mod_be, uint16_t mod_len,
                                         &cc310_work.rsa.tmp.prime,
                                         in_ram, mod_len, out_ram);
         }
+#ifdef CC310_RSA4096_KAT
+        if (err == CRYS_OK) ++kat_hw_ops;
+#endif
         if (err == CRYS_OK && mbedtls_mpi_read_binary(out, out_ram, mod_len) != 0) {
             err = (CRYSError_t)1u;
         }
@@ -1434,6 +1454,20 @@ cleanup:
     }
     return ret;
 }
+
+#ifdef CC310_RSA4096_KAT
+#include "../tests/rsa4096_vector.h"
+
+bool cc310_rsa4096_kat(void) {
+    uint8_t block[sizeof(kat_expected)];
+    if (!cc310_ready || cc310_busy) return false;
+    kat_hw_ops = kat_sw_ops = 0;
+    for (size_t i = 0; i < sizeof(block); ++i) block[i] = (uint8_t)i;
+    // Match PIV's in-place private operation. A correct software fallback is NOT a pass.
+    return rsa_private(&kat_key, block, block) == 0 && kat_hw_ops == 2 && kat_sw_ops == 0 &&
+           !cc310_busy && memcmp(block, kat_expected, sizeof(block)) == 0;
+}
+#endif
 
 /* ========================================================================== */
 /* CC310 AES-128 overrides (aes128_enc, aes128_dec, aes_crypt ECB/CBC)        */

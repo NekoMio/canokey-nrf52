@@ -106,6 +106,18 @@ With the Nordic SDK headers installed, CTest also runs `cc310`: simulated hardwa
 
 For simulated automatic registration, signing, UV enforcement, reset timeouts and fresh short/long press checks, repeat the host build with `cmake -S tests -B build/test-e104 -DCANOKEY_DAILY_TOUCHLESS=ON`, then build and run CTest in `build/test-e104`. The button events and clock are simulated.
 
+### Standalone RSA-4096 hardware test (disposable E104 only)
+
+```sh
+cmake -S . -B build/e104-rsa-kat -DCMAKE_TOOLCHAIN_FILE=toolchain.cmake \
+  -DCMAKE_BUILD_TYPE=Release -DCANOKEY_BOARD=OPT_BOARD_E104_BT5040U -DCC310_RSA4096_KAT=ON
+cmake --build build/e104-rsa-kat --target canokey.hex -j4
+```
+
+This **replaces the authenticator** with a diagnostic image. It does not start USB or mount LittleFS. After the test, LED 0 repeats **one flash for pass** or **three for fail**. No repeating pattern is inconclusive. Restore normal firmware via the bootloader afterwards.
+
+The public test fixture uses a dedicated 4096-bit test key and a 512-byte input. A pass requires two successful CC310 private operations, no software fallback, successful CRT verification and an exact in-place result match. Host CTest emulates the two primitives and checks rejection of a corrupt result and a second-call failure. Neither test establishes side-channel resistance or tests hardware key generation.
+
 Hardware validation is still required: verify CCID with `pcsc_scan` and `gpg --card-status`, WebUSB with [CanoKey Console](https://console.canokeys.org/), HID reports and physical touch, and CTAP2 registration/signing across power cycles. Exercise immediate OUT after enumeration, reset during bulk transfers, and suspend/resume while an APDU is running. This port keeps the USB peripheral active during suspend to preserve queued transfers; low-power suspend is not implemented.
 
 ## Documentation and license
