@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#include <aes.h>
+#include <block-cipher.h>
 #include <cc310.h>
 #include <common.h>
 #include <device.h>
@@ -26,12 +28,15 @@
 #include <crys_ecpki_domain.h>
 #include <crys_ecpki_ecdsa.h>
 #include <crys_ecpki_kg.h>
+#include <crys_hash.h>
 #include <crys_rnd.h>
 #include <crys_rnd_error.h>
 #include <crys_rsa_build.h>
 #include <crys_rsa_kg.h>
 #include <crys_rsa_prim.h>
+#include <psa/crypto.h>
 #include <sns_silib.h>
+#include <ssi_aes.h>
 
 /* External SM2 signer defined in canokey-crypto/src/ecc.c */
 extern int sm2_mbedtls_dsa_sign(uint32_t algo, mbedtls_mpi *key, const uint8_t *msg, size_t msg_len, uint8_t *sig,
@@ -70,6 +75,8 @@ static union {
     } ecpki;
     CRYS_ECMONT_TempBuff_t ecmont;
     CRYS_ECEDW_TempBuff_t ecedw;
+    SaSiAesUserContext_t aes;
+    CRYS_HASHUserContext_t hash;
     struct {
         CRYS_RSAUserPrivKey_t priv;
         CRYS_RSAUserPubKey_t pub;
@@ -1356,4 +1363,437 @@ cleanup:
         return sw_rsa_private(key, input, output);
     }
     return ret;
+}
+
+/* ========================================================================== */
+/* CC310 AES-128 overrides (aes128_enc, aes128_dec, aes_crypt ECB/CBC)        */
+/* ========================================================================== */
+
+static int sw_aes128_ecb(const uint8_t *in, uint8_t *out, const uint8_t *key, psa_key_usage_t usage) {
+    if (psa_crypto_init() != PSA_SUCCESS) return -1;
+
+    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attr, 128);
+    psa_set_key_usage_flags(&attr, usage);
+    psa_set_key_algorithm(&attr, PSA_ALG_ECB_NO_PADDING);
+
+    psa_key_id_t key_id;
+    if (psa_import_key(&attr, key, 16, &key_id) != PSA_SUCCESS) return -1;
+
+    size_t out_len = 0;
+    psa_status_t status = (usage == PSA_KEY_USAGE_ENCRYPT)
+                              ? psa_cipher_encrypt(key_id, PSA_ALG_ECB_NO_PADDING, in, 16, out, 16, &out_len)
+                              : psa_cipher_decrypt(key_id, PSA_ALG_ECB_NO_PADDING, in, 16, out, 16, &out_len);
+    psa_destroy_key(key_id);
+    return (status == PSA_SUCCESS && out_len == 16) ? 0 : -1;
+}
+
+static int cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t dir,
+                            const uint8_t *key, const uint8_t *iv,
+                            const uint8_t *in, uint8_t *out, size_t len) {
+    uint8_t key_ram[16];
+    uint8_t iv_ram[16];
+    uint8_t buf_in[256];
+    uint8_t buf_out[256];
+    SaSiAesUserKeyData_t key_data = {.pKey = key_ram, .keySize = sizeof(key_ram)};
+
+    memcpy(key_ram, key, sizeof(key_ram));
+    if (mode == SASI_AES_MODE_CBC) memcpy(iv_ram, iv, sizeof(iv_ram));
+
+    cc310_busy = true;
+    SaSiError_t err = SaSi_AesInit(&cc310_work.aes, dir, mode, SASI_AES_PADDING_NONE);
+    if (err == SASI_OK && mode == SASI_AES_MODE_CBC) {
+        err = SaSi_AesSetIv(&cc310_work.aes, iv_ram);
+    }
+    if (err == SASI_OK) {
+        err = SaSi_AesSetKey(&cc310_work.aes, SASI_AES_USER_KEY, &key_data, sizeof(key_data));
+    }
+
+    size_t off = 0;
+    while (err == SASI_OK && len - off > sizeof(buf_in)) {
+        memcpy(buf_in, in + off, sizeof(buf_in));
+        err = SaSi_AesBlock(&cc310_work.aes, buf_in, sizeof(buf_in), buf_out);
+        if (err == SASI_OK) {
+            memcpy(out + off, buf_out, sizeof(buf_in));
+            off += sizeof(buf_in);
+        }
+    }
+    if (err == SASI_OK) {
+        size_t rem = len - off;
+        size_t out_size = rem;
+        memcpy(buf_in, in + off, rem);
+        err = SaSi_AesFinish(&cc310_work.aes, rem, buf_in, rem, buf_out, &out_size);
+        if (err == SASI_OK && out_size == rem) {
+            memcpy(out + off, buf_out, rem);
+        } else if (err == SASI_OK) {
+            err = (SaSiError_t)1u;
+        }
+    }
+
+    SaSi_AesFree(&cc310_work.aes);
+    memzero(&cc310_work.aes, sizeof(cc310_work.aes));
+    cc310_busy = false;
+
+    memzero(key_ram, sizeof(key_ram));
+    memzero(iv_ram, sizeof(iv_ram));
+    memzero(buf_in, sizeof(buf_in));
+    memzero(buf_out, sizeof(buf_out));
+    return err == SASI_OK ? 0 : -1;
+}
+
+int aes128_enc(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    if (cc310_ready && !cc310_busy &&
+        cc310_aes128_run(SASI_AES_MODE_ECB, SASI_AES_ENCRYPT, key, NULL, in, out, AES_BLOCK_SIZE) == 0) {
+        return 0;
+    }
+    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_ENCRYPT);
+}
+
+int aes128_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    if (cc310_ready && !cc310_busy &&
+        cc310_aes128_run(SASI_AES_MODE_ECB, SASI_AES_DECRYPT, key, NULL, in, out, AES_BLOCK_SIZE) == 0) {
+        return 0;
+    }
+    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_DECRYPT);
+}
+
+int aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_size,
+              const uint8_t *key, const uint8_t iv[AES_BLOCK_SIZE], const uint8_t *in,
+              uint8_t *out, size_t len) {
+    enum BLOCK_CIPHER_MODE block_mode;
+    SaSiAesOperationMode_t cc_mode;
+    switch (mode) {
+    case AES_MODE_ECB:
+        block_mode = ECB;
+        cc_mode = SASI_AES_MODE_ECB;
+        break;
+    case AES_MODE_CBC:
+        block_mode = CBC;
+        cc_mode = SASI_AES_MODE_CBC;
+        break;
+    default:
+        return -1;
+    }
+
+    if (operation != AES_OP_ENCRYPT && operation != AES_OP_DECRYPT) return -1;
+    if (key_size != AES_KEY_128 && key_size != AES_KEY_192 && key_size != AES_KEY_256) return -1;
+    if (len % AES_BLOCK_SIZE != 0) return -1;
+    if (len == 0) return 0;
+    if (in == NULL || out == NULL || key == NULL || (mode == AES_MODE_CBC && iv == NULL)) return -1;
+
+    if (key_size == AES_KEY_128 && cc310_ready && !cc310_busy) {
+        SaSiAesEncryptMode_t dir = (operation == AES_OP_ENCRYPT) ? SASI_AES_ENCRYPT : SASI_AES_DECRYPT;
+        if (cc310_aes128_run(cc_mode, dir, key, iv, in, out, len) == 0) return 0;
+    }
+
+    int (*encrypt)(const uint8_t *in, uint8_t *out, const uint8_t *key);
+    int (*decrypt)(const uint8_t *in, uint8_t *out, const uint8_t *key);
+    switch (key_size) {
+    case AES_KEY_128:
+        encrypt = aes128_enc;
+        decrypt = aes128_dec;
+        break;
+    case AES_KEY_192:
+        encrypt = aes192_enc;
+        decrypt = aes192_dec;
+        break;
+    case AES_KEY_256:
+        encrypt = aes256_enc;
+        decrypt = aes256_dec;
+        break;
+    default:
+        return -1;
+    }
+
+    block_cipher_config cfg = {
+        .mode = block_mode,
+        .in = in,
+        .in_size = len,
+        .out = out,
+        .iv = iv,
+        .key = key,
+        .block_size = AES_BLOCK_SIZE,
+        .encrypt = encrypt,
+        .decrypt = decrypt,
+    };
+    return operation == AES_OP_ENCRYPT ? block_cipher_enc(&cfg) : block_cipher_dec(&cfg);
+}
+
+/* ========================================================================== */
+/* CC310 SHA-1 / SHA-256 overrides                                            */
+/* ========================================================================== */
+
+#define CC310_HASH_MAGIC 0x43434831u /* "CCH1" */
+#define CC310_HASH_SLOTS 4u
+#define CC310_HASH_SLOT_NONE 0xFFu
+
+/*
+ * CRYS_HASHUserContext_t is 240 bytes, whereas sha1_ctx_t / sha256_ctx_t are
+ * 232 bytes (psa_hash_operation_t). Also CRYS_HASH_Update forbids subsequent
+ * updates after a non-64-byte-multiple chunk and requires RAM input for DMA.
+ *
+ * We therefore store a 72-byte wrapper inside sha*_ctx_t with a 64-byte tail
+ * buffer, lazily allocating one of CC310_HASH_SLOTS hardware contexts only
+ * when streaming past 64 bytes (short <= 64 B hashes use cc310_work.hash in
+ * final() with zero pool allocation). If CC310 is unavailable or all slots are
+ * in use prior to the first flush, we transparently migrate to PSA software.
+ */
+typedef struct {
+    uint32_t magic;
+    uint8_t mode;
+    uint8_t slot;
+    uint8_t tail_len;
+    uint8_t failed;
+    uint8_t tail[64];
+} cc310_hash_ctx_t;
+
+_Static_assert(sizeof(cc310_hash_ctx_t) <= sizeof(sha1_ctx_t), "cc310_hash_ctx_t exceeds sha1_ctx_t");
+_Static_assert(sizeof(cc310_hash_ctx_t) <= sizeof(sha256_ctx_t), "cc310_hash_ctx_t exceeds sha256_ctx_t");
+
+static CRYS_HASHUserContext_t hash_pool[CC310_HASH_SLOTS];
+static bool hash_slot_used[CC310_HASH_SLOTS];
+
+static psa_algorithm_t hash_mode_to_psa(uint8_t mode) {
+    return (mode == CRYS_HASH_SHA1_mode) ? PSA_ALG_SHA_1 : PSA_ALG_SHA_256;
+}
+
+static void sw_psa_hash_init(psa_hash_operation_t *op, psa_algorithm_t alg) {
+    if (psa_crypto_init() != PSA_SUCCESS) return;
+    *op = psa_hash_operation_init();
+    (void)psa_hash_setup(op, alg);
+}
+
+static void sw_psa_hash_update(psa_hash_operation_t *op, const uint8_t *data, size_t len) {
+    if (len == 0) return;
+    (void)psa_hash_update(op, data, len);
+}
+
+static void sw_psa_hash_final(psa_hash_operation_t *op, uint8_t *digest, size_t digest_len) {
+    size_t out_len = 0;
+    (void)psa_hash_finish(op, digest, digest_len, &out_len);
+    memzero(op, sizeof(*op));
+}
+
+static bool cc310_hash_migrate_to_psa(void *raw_ctx, cc310_hash_ctx_t *h, const uint8_t *extra, size_t extra_len) {
+    uint8_t saved_tail[64];
+    uint8_t saved_len = h->tail_len;
+    psa_algorithm_t alg = hash_mode_to_psa(h->mode);
+    memcpy(saved_tail, h->tail, saved_len);
+
+    psa_hash_operation_t *op = (psa_hash_operation_t *)raw_ctx;
+    memzero(op, sizeof(*op));
+    sw_psa_hash_init(op, alg);
+    sw_psa_hash_update(op, saved_tail, saved_len);
+    sw_psa_hash_update(op, extra, extra_len);
+    memzero(saved_tail, sizeof(saved_tail));
+    return true;
+}
+
+static uint8_t cc310_hash_alloc_slot(CRYS_HASH_OperationMode_t mode) {
+    if (!cc310_ready || cc310_busy) return CC310_HASH_SLOT_NONE;
+    for (uint8_t i = 0; i < CC310_HASH_SLOTS; ++i) {
+        if (!hash_slot_used[i]) {
+            cc310_busy = true;
+            CRYSError_t err = CRYS_HASH_Init(&hash_pool[i], mode);
+            cc310_busy = false;
+            if (err == CRYS_OK) {
+                hash_slot_used[i] = true;
+                return i;
+            }
+            memzero(&hash_pool[i], sizeof(hash_pool[i]));
+            return CC310_HASH_SLOT_NONE;
+        }
+    }
+    return CC310_HASH_SLOT_NONE;
+}
+
+static void cc310_hash_free_slot(uint8_t slot) {
+    if (slot < CC310_HASH_SLOTS) {
+        memzero(&hash_pool[slot], sizeof(hash_pool[slot]));
+        hash_slot_used[slot] = false;
+    }
+}
+
+static CRYSError_t cc310_hash_feed_ram(CRYS_HASHUserContext_t *hw_ctx, const uint8_t *data, size_t len) {
+    uint8_t stage[256];
+    CRYSError_t err = CRYS_OK;
+    cc310_busy = true;
+    while (err == CRYS_OK && len > 0) {
+        size_t chunk = len > sizeof(stage) ? sizeof(stage) : len;
+        memcpy(stage, data, chunk);
+        err = CRYS_HASH_Update(hw_ctx, stage, chunk);
+        data += chunk;
+        len -= chunk;
+    }
+    cc310_busy = false;
+    memzero(stage, sizeof(stage));
+    return err;
+}
+
+static void cc310_hash_init(void *raw_ctx, CRYS_HASH_OperationMode_t mode) {
+    if (!cc310_ready || cc310_busy) {
+        sw_psa_hash_init((psa_hash_operation_t *)raw_ctx, hash_mode_to_psa((uint8_t)mode));
+        return;
+    }
+    cc310_hash_ctx_t *h = (cc310_hash_ctx_t *)raw_ctx;
+    h->magic = CC310_HASH_MAGIC;
+    h->mode = (uint8_t)mode;
+    h->slot = CC310_HASH_SLOT_NONE;
+    h->tail_len = 0;
+    h->failed = 0;
+}
+
+static void cc310_hash_update(void *raw_ctx, const uint8_t *data, size_t len) {
+    cc310_hash_ctx_t *h = (cc310_hash_ctx_t *)raw_ctx;
+    if (h->magic != CC310_HASH_MAGIC) {
+        sw_psa_hash_update((psa_hash_operation_t *)raw_ctx, data, len);
+        return;
+    }
+    if (len == 0 || h->failed) return;
+
+    /* Stay lazy as long as total buffered bytes <= 64. */
+    if (h->slot == CC310_HASH_SLOT_NONE && (size_t)h->tail_len + len <= sizeof(h->tail)) {
+        memcpy(h->tail + h->tail_len, data, len);
+        h->tail_len = (uint8_t)(h->tail_len + len);
+        return;
+    }
+
+    /* Exceeded 64 bytes: lazily allocate a hardware streaming slot or migrate to PSA. */
+    if (h->slot == CC310_HASH_SLOT_NONE) {
+        h->slot = cc310_hash_alloc_slot((CRYS_HASH_OperationMode_t)h->mode);
+        if (h->slot == CC310_HASH_SLOT_NONE) {
+            cc310_hash_migrate_to_psa(raw_ctx, h, data, len);
+            return;
+        }
+    }
+
+    if (cc310_busy) {
+        h->failed = 1;
+        return;
+    }
+
+    CRYS_HASHUserContext_t *hw_ctx = &hash_pool[h->slot];
+
+    /* Complete and flush buffered partial block first. */
+    if (h->tail_len > 0) {
+        size_t need = sizeof(h->tail) - h->tail_len;
+        if (len < need) {
+            memcpy(h->tail + h->tail_len, data, len);
+            h->tail_len = (uint8_t)(h->tail_len + len);
+            return;
+        }
+        memcpy(h->tail + h->tail_len, data, need);
+        data += need;
+        len -= need;
+        h->tail_len = 0;
+
+        cc310_busy = true;
+        CRYSError_t err = CRYS_HASH_Update(hw_ctx, h->tail, sizeof(h->tail));
+        cc310_busy = false;
+        if (err != CRYS_OK) {
+            h->failed = 1;
+            return;
+        }
+    }
+
+    /* Flush all remaining full 64-byte blocks. */
+    size_t full = len & ~((size_t)63u);
+    if (full > 0) {
+        if (cc310_hash_feed_ram(hw_ctx, data, full) != CRYS_OK) {
+            h->failed = 1;
+            return;
+        }
+        data += full;
+        len -= full;
+    }
+
+    if (len > 0) {
+        memcpy(h->tail, data, len);
+        h->tail_len = (uint8_t)len;
+    }
+}
+
+static void cc310_hash_final(void *raw_ctx, uint8_t *digest, size_t digest_len) {
+    cc310_hash_ctx_t *h = (cc310_hash_ctx_t *)raw_ctx;
+    if (h->magic != CC310_HASH_MAGIC) {
+        sw_psa_hash_final((psa_hash_operation_t *)raw_ctx, digest, digest_len);
+        return;
+    }
+
+    CRYS_HASH_Result_t res;
+    CRYSError_t err = (CRYSError_t)1u;
+
+    if (h->slot == CC310_HASH_SLOT_NONE) {
+        /* Entire message (0..64 bytes) is in h->tail. */
+        if (cc310_ready && !cc310_busy && !h->failed) {
+            cc310_busy = true;
+            err = CRYS_HASH_Init(&cc310_work.hash, (CRYS_HASH_OperationMode_t)h->mode);
+            if (err == CRYS_OK && h->tail_len > 0) {
+                err = CRYS_HASH_Update(&cc310_work.hash, h->tail, h->tail_len);
+            }
+            if (err == CRYS_OK) {
+                err = CRYS_HASH_Finish(&cc310_work.hash, res);
+            }
+            memzero(&cc310_work.hash, sizeof(cc310_work.hash));
+            cc310_busy = false;
+        }
+        if (err == CRYS_OK) {
+            memcpy(digest, res, digest_len);
+            memzero(res, sizeof(res));
+            memzero(h, sizeof(*h));
+            return;
+        }
+        /* Seamless fallback using buffered tail bytes. */
+        cc310_hash_migrate_to_psa(raw_ctx, h, NULL, 0);
+        sw_psa_hash_final((psa_hash_operation_t *)raw_ctx, digest, digest_len);
+        return;
+    }
+
+    /* Multi-block streaming context using hash_pool[h->slot]. */
+    uint8_t slot = h->slot;
+    if (!h->failed && !cc310_busy) {
+        cc310_busy = true;
+        err = CRYS_OK;
+        if (h->tail_len > 0) {
+            err = CRYS_HASH_Update(&hash_pool[slot], h->tail, h->tail_len);
+        }
+        if (err == CRYS_OK) {
+            err = CRYS_HASH_Finish(&hash_pool[slot], res);
+        }
+        cc310_busy = false;
+    }
+    cc310_hash_free_slot(slot);
+
+    if (err == CRYS_OK) {
+        memcpy(digest, res, digest_len);
+    } else {
+        memset(digest, 0, digest_len);
+    }
+    memzero(res, sizeof(res));
+    memzero(h, sizeof(*h));
+}
+
+void sha1_init(sha1_ctx_t *ctx) {
+    cc310_hash_init(ctx, CRYS_HASH_SHA1_mode);
+}
+
+void sha1_update(sha1_ctx_t *ctx, const uint8_t *data, size_t len) {
+    cc310_hash_update(ctx, data, len);
+}
+
+void sha1_final(sha1_ctx_t *ctx, uint8_t digest[SHA1_DIGEST_LENGTH]) {
+    cc310_hash_final(ctx, digest, SHA1_DIGEST_LENGTH);
+}
+
+void sha256_init(sha256_ctx_t *ctx) {
+    cc310_hash_init(ctx, CRYS_HASH_SHA256_mode);
+}
+
+void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    cc310_hash_update(ctx, data, len);
+}
+
+void sha256_final(sha256_ctx_t *ctx, uint8_t digest[SHA256_DIGEST_LENGTH]) {
+    cc310_hash_final(ctx, digest, SHA256_DIGEST_LENGTH);
 }
