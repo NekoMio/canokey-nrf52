@@ -27,11 +27,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <board.h>
 #include <apdu.h>
 #include <applets.h>
-#include <board.h>
+#include <device-config.h>
 #include <device.h>
-#include <globals.h>
 #include <lfs_init.h>
 #include <usb_device.h>
 
@@ -51,21 +51,25 @@ static void log_init(void) {
 
 /*------------- MAIN -------------*/
 int main(void) {
-    has_touch = 1;
-
     board_init();
     log_init();
 
-    littlefs_init();
-    usb_device_init();
-
-    DBG_MSG("Init applets\n");
-    applets_install();
+    if (littlefs_init() < 0) {
+        ERR_MSG("Unrecognized or damaged storage; refusing to initialize\n");
+        for (;;) {}
+    }
     init_apdu_buffer();
+    device_init();
+    if (applets_install() != 0 || device_config_mark_initialized() != 0) {
+        ERR_MSG("Applet installation failed\n");
+        for (;;) {}
+    }
+    usb_device_init();
 
     while(1) {
         NRF_LOG_FLUSH();
-        device_loop(has_touch);
+        device_loop();
+        board_usb_poll();
     }
 
     return 0;

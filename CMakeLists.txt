@@ -5,9 +5,8 @@ option(ENABLE_DEBUG_OUTPUT "Print debug messages" OFF)
 project(canokey-nrf52 C ASM)
 set(TARGET canokey)
 
-# board selection, see config/board_selection.h for avaliable boards
-set(CANOKEY_BOARD OPT_BOARD_NRF52840_DONGLE)
-# set(CANOKEY_BOARD OPT_BOARD_MAKERDIARY_M2_DOCK)
+# Board selection, see config/board_selection.h for available boards.
+set(CANOKEY_BOARD OPT_BOARD_NRF52840_DONGLE CACHE STRING "Board from config/board_selection.h")
 
 set(BASE_DIR ${CMAKE_CURRENT_LIST_DIR}/)
 set(NRF5_SDK_DIR ${BASE_DIR}/nrf_sdk/nRF5_SDK_17.1.0_ddde560)
@@ -17,18 +16,21 @@ set(LINKER_SCRIPT "${BASE_DIR}/nrf52840.ld")
 add_definitions(-DNRF52840_XXAA)
 add_definitions(-DMBR_PRESENT)
 add_definitions(-DCFG_BOARD=${CANOKEY_BOARD})
-add_definitions(-DCFG_TUSB_MCU=OPT_MCU_NRF5X)
-add_definitions(-DMBEDTLS_CONFIG_FILE="${BASE_DIR}/config/mbedtls_config.h")
+add_compile_definitions(__STACK_SIZE=98304 __HEAP_SIZE=98304)
+set(TF_PSA_CRYPTO_USER_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/config/psa_config.h" CACHE FILEPATH "nRF52 PSA configuration")
 
 # nrf5 sdk configs
 add_definitions(-DCUSTOM_BOARD_INC=board_selection)
 add_definitions(-DBSP_DEFINES_ONLY)
-add_definitions(-DCONFIG_GPIO_AS_PINRESET)
+# The Makerdiary USB dongle uses P0.18 for user presence, not nRESET.
+if(NOT CANOKEY_BOARD STREQUAL "OPT_BOARD_MAKERDIARY_NRF52840_USB_DONGLE")
+    add_definitions(-DCONFIG_GPIO_AS_PINRESET)
+endif()
 add_definitions(-DFLOAT_ABI_HARD)
 
 set(CMAKE_C_STANDARD 11)
 set(COMMON_COMPILE_FLAGS "-mcpu=cortex-m4 -mthumb -mabi=aapcs -mfloat-abi=hard -mfpu=fpv4-sp-d16")
-set(EXTRA_COMPILE_FLAGS "-ffunction-sections -fdata-sections -fno-strict-aliasing -fno-builtin -fshort-enums")
+set(EXTRA_COMPILE_FLAGS "-ffunction-sections -fdata-sections -fno-strict-aliasing -fno-builtin -fshort-enums -fstack-usage")
 
 set(WARNING_FLAGS "-Wall")
 
@@ -65,17 +67,14 @@ target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/config)
 # nrf sdk binary libraries
 target_link_libraries(${TARGET} PRIVATE ${NRF5_SDK_LIBRARIES})
 
-# TinyUSB DCD configure
-set(DCD_INCLUDE_DIRS
-    ${NRF5_SDK_INCLUDES}
-    ${BASE_DIR}/config
-)
-
-set(TINYUSB_MCU "OPT_MCU_NRF5X" CACHE STRING "TinyUSB MCU name")
-set(TINYUSB_DCD_INCLUDES ${DCD_INCLUDE_DIRS} CACHE STRING "TinyUSB DCD include paths")
-
-# CanoKey Core
+# Use Core's USB stack with the SDK's nrfx USBD driver. No external NFC chip.
+set(ENABLE_NFC 0)
+set(ENABLE_APPLET_NDEF 0)
+add_compile_definitions(LFS_NO_DEBUG LFS_NO_WARN LFS_NO_ERROR LFS_NO_ASSERT)
+include(cmake/Presence.cmake)
 add_subdirectory(canokey-core)
+apply_presence_policy()
+target_compile_definitions(canokey-core PUBLIC DEVICE_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/usb_config.h")
 target_link_libraries(${TARGET} PRIVATE
     -Wl,--whole-archive
     canokey-core
@@ -90,7 +89,7 @@ set(gitrev include/git-rev.h)
 add_custom_target(gitrev
     ${CMAKE_COMMAND} -E remove -f ${CMAKE_CURRENT_SOURCE_DIR}/${gitrev}
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_CURRENT_SOURCE_DIR}/${gitrev_in} ${CMAKE_CURRENT_SOURCE_DIR}/${gitrev}
-    COMMAND git describe --always --tags --long --abbrev=8 --dirty >> ${CMAKE_CURRENT_SOURCE_DIR}/${gitrev}
+    COMMAND git -C ${CMAKE_CURRENT_SOURCE_DIR} describe --always --tags --long --abbrev=8 --dirty >> ${CMAKE_CURRENT_SOURCE_DIR}/${gitrev}
 )
 
 # Create a binary from the elf
@@ -113,7 +112,7 @@ add_custom_command(TARGET ${TARGET} POST_BUILD
 # Generate UF2 package for Adafruit bootloader
 add_custom_target(${TARGET}_flash.uf2
     DEPENDS ${TARGET}.hex
-    COMMAND python ${BASE_DIR}/utils/uf2/utils/uf2conv.py --convert --family 0xADA52840 -o ${TARGET}_flash.uf2 ${TARGET}.hex
+    COMMAND ${PYTHON_EXE} ${BASE_DIR}/utils/uf2/utils/uf2conv.py --convert --family 0xADA52840 -o ${TARGET}_flash.uf2 ${TARGET}.hex
 )
 
 # NRF sdk config tool

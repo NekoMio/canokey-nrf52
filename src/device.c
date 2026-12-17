@@ -1,30 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
 #include <board.h>
-#include <device.h>
-#include <globals.h>
-#include <tusb.h>
-
-#include <nrf_gpio.h>
-#include <nrfx.h>
-#include <nrfx_timer.h>
-#include <nrfx_uarte.h>
-#include <nrfx_rng.h>
-
 #include <boards.h>
+#include <device.h>
+#include <mbedtls/platform.h>
+#include <nrf_rng.h>
+#include <psa/crypto.h>
+#include <rand.h>
+#ifdef CANOKEY_DAILY_TOUCHLESS
+#include <reset-touch.h>
+#endif
 
 const uint32_t TOUCH_GAP_TIME = 800; /* Gap period (in ms) between two consecutive touch events */
 const uint32_t MIN_LONG_TOUCH_TIME = 500;
 const uint32_t MIN_TOUCH_TIME = 20;
 
 
-uint32_t device_get_tick() {
+uint32_t device_get_tick(void) {
     return system_ticks;
 }
 
 void device_delay(int ms) {
     uint32_t start_ms = device_get_tick();
-    while(device_get_tick() - start_ms < ms) {
-        // Wait
-        tud_task();
+    while (ms > 0 && device_get_tick() - start_ms < (uint32_t)ms) {
+        __WFE();
     }
 }
 
@@ -40,7 +38,19 @@ inline static bool btn_down() {
     return bsp_board_button_state_get(BSP_BOARD_BUTTON_0);
 }
 
-static void (*tim_callback)(void);
+#ifdef CANOKEY_DAILY_TOUCHLESS
+static volatile bool require_release;
+
+void board_begin_reset_touch(void) {
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    require_release = true;
+    set_touch_result(TOUCH_NO);
+    __set_PRIMASK(mask);
+}
+#endif
+
+static void (*volatile tim_callback)(void);
 
 // every 10ms
 void timer_touch_handler(nrf_timer_event_t event_type, void *p_context) {
@@ -52,22 +62,16 @@ void timer_touch_handler(nrf_timer_event_t event_type, void *p_context) {
   };
   static uint32_t event_tick, fsm = TOUCH_STATE_IDLE;
   uint32_t tick = device_get_tick();
+#ifdef CANOKEY_DAILY_TOUCHLESS
+  if (require_release) {
+    fsm = TOUCH_STATE_DEASSERT;
+    require_release = false;
+  }
+#endif
   switch (fsm)
   {
   case TOUCH_STATE_IDLE:
-#ifdef DEBUG_OUTPUT
-    // Emulate touch events with UART input
-    // if (LL_USART_IsActiveFlag_RXNE(DBG_UART.Instance)) {
-    //   int data = LL_USART_ReceiveData8(DBG_UART.Instance);
-    //   DBG_MSG("UART: %x\n", data);
-    //   if ('T' == data || 'L' == data) {
-    //     set_touch_result('T' == data ? TOUCH_SHORT : TOUCH_LONG);
-    //     fsm = TOUCH_STATE_ASSERT;
-    //     event_tick = tick;
-    //   }
-    // }
-#endif
-    if(has_touch && btn_down()) {
+    if(btn_down()) {
       fsm = TOUCH_STATE_DOWN;
       event_tick = tick;
     }
@@ -101,33 +105,49 @@ void timer_touch_handler(nrf_timer_event_t event_type, void *p_context) {
 }
 
 void device_set_timeout(void (*callback)(void), uint16_t timeout) {
-    // DBG_MSG("CB=%p Time=%hu\n", callback, timeout);
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     nrfx_timer_disable(&m_timer_timeout);
-    if(timeout == 0) {
-        return;
+    nrf_timer_event_clear(m_timer_timeout.p_reg, NRF_TIMER_EVENT_COMPARE0);
+    tim_callback = timeout ? callback : NULL;
+    if (tim_callback) {
+        nrfx_timer_extended_compare(&m_timer_timeout, NRF_TIMER_CC_CHANNEL0,
+                                    nrfx_timer_ms_to_ticks(&m_timer_timeout, timeout),
+                                    NRF_TIMER_SHORT_COMPARE0_STOP_MASK, true);
+        nrfx_timer_enable(&m_timer_timeout);
     }
-
-    tim_callback = callback;
-    nrfx_timer_compare(&m_timer_timeout, 0, nrfx_timer_ms_to_ticks(&m_timer_timeout, timeout), true);
-    nrfx_timer_enable(&m_timer_timeout);
+    __set_PRIMASK(mask);
 }
 
 void timer_timeout_handler(nrf_timer_event_t event_type, void *p_context) {
-    if(tim_callback) {
-        tim_callback();
+    void (*callback)(void) = tim_callback;
+    tim_callback = NULL;
+    if (callback) callback();
+}
+
+// Only main-loop crypto consumes the RNG. Keep it running across a full
+// request, with hardware bias correction enabled by board_init().
+void random_buffer(uint8_t *buf, size_t len) {
+    nrf_rng_event_clear(NRF_RNG_EVENT_VALRDY);
+    nrf_rng_task_trigger(NRF_RNG_TASK_START);
+    while (len--) {
+        while (!nrf_rng_event_get(NRF_RNG_EVENT_VALRDY)) {}
+        *buf++ = nrf_rng_random_value_get();
+        nrf_rng_event_clear(NRF_RNG_EVENT_VALRDY);
     }
+    nrf_rng_task_trigger(NRF_RNG_TASK_STOP);
 }
 
 uint32_t random32(void) {
-    nrfx_rng_start();
+    uint32_t word;
+    random_buffer((uint8_t *)&word, sizeof(word));
+    return word;
+}
 
-    // rng_count is incremented in irq handler
-    while(rng_count <= 3);
-    nrfx_rng_stop();
-
-    uint32_t data = rng_data_word;
-    rng_data_word = 0;
-    rng_count = 0;
-
-    return data;
+int mbedtls_platform_get_entropy(psa_driver_get_entropy_flags_t flags, size_t *estimate_bits,
+                                 unsigned char *output, size_t output_size) {
+    if (flags) return PSA_ERROR_NOT_SUPPORTED;
+    random_buffer(output, output_size);
+    *estimate_bits = output_size * 8;
+    return 0;
 }

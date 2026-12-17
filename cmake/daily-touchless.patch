@@ -1,0 +1,153 @@
+--- a/admin.c
++++ b/admin.c
+@@ -6,4 +6,5 @@
+ #include <device-config.h>
+ #include <device.h>
++#include <reset-touch.h>
+ #include <fs.h>
+ #if ENABLE_APPLET_NDEF
+@@ -525,4 +526,5 @@
+
+   if (is_nfc()) EXCEPT(SW_CONDITIONS_NOT_SATISFIED);
++  board_begin_reset_touch();
+   if (strong_user_presence_test() < 0) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+ #endif
+@@ -620,10 +622,13 @@
+     break;
+   case ADMIN_INS_RESET_OPENPGP:
++    if (!board_confirm_applet_reset()) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+     ret = openpgp_install(1);
+     break;
+   case ADMIN_INS_RESET_PIV:
++    if (!board_confirm_applet_reset()) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+     ret = piv_install(1);
+     break;
+   case ADMIN_INS_RESET_OATH:
++    if (!board_confirm_applet_reset()) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+     ret = oath_install(1);
+     break;
+@@ -650,4 +655,5 @@
+     break;
+   case ADMIN_INS_RESET_CTAP:
++    if (!board_confirm_applet_reset()) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+     ret = ctap_install(1);
+     break;
+--- a/ctap.c
++++ b/ctap.c
+@@ -14,4 +14,5 @@
+ #include <ctaphid.h>
+ #include <device.h>
++#include <reset-touch.h>
+ #include <fs.h>
+ #include <hmac.h>
+@@ -22,4 +23,8 @@
+ #include <string.h>
+
++// Only the explicitly listed MakeCredential/GetAssertion/Selection sites are automatic.
++// New commands, including reset, must continue using Core's physical WAIT().
++#define DAILY_CONFIRM() do { if (!device_usb_ready()) return CTAP2_ERR_KEEPALIVE_CANCEL; } while (0)
++
+ #define CHECK_PARSER_RET(ret)                                                                                          \
+   do {                                                                                                                 \
+@@ -1763,8 +1768,5 @@
+   // 1. If authenticator supports clientPin features and the platform sends a zero length pin_uv_auth_param
+   if ((mc->parsed_params & PARAM_PIN_UV_AUTH_PARAM) && mc->pin_uv_auth_param_len == 0) {
+-    // a. Request evidence of user interaction in an authenticator-specific way (e.g., flash the LED light).
+-    // b. If the user declines permission, or the operation times out, then end the operation by returning
+-    //    CTAP2_ERR_OPERATION_DENIED.
+-    WAIT(CTAP2_ERR_OPERATION_DENIED);
++    DAILY_CONFIRM();
+     // c. If evidence of user interaction is provided in this step then return either CTAP2_ERR_PIN_NOT_SET
+     //    if PIN is not set or CTAP2_ERR_PIN_INVALID if PIN has been set.
+@@ -1897,5 +1899,5 @@
+           //        (2) Regardless of whether user presence is obtained or the authenticator times out,
+           //            terminate this procedure and return CTAP2_ERR_CREDENTIAL_EXCLUDED.
+-          if (!userPresentFlagValue) WAIT(CTAP2_ERR_CREDENTIAL_EXCLUDED);
++          if (!userPresentFlagValue) DAILY_CONFIRM();
+           //    v. Else, (implying userPresentFlagValue is true) terminate this procedure and return
+           //    CTAP2_ERR_CREDENTIAL_EXCLUDED.
+@@ -1919,10 +1921,10 @@
+   if (mc->parsed_params & PARAM_PIN_UV_AUTH_PARAM) {
+     if (!cp_get_user_present_flag_value()) {
+-      WAIT(CTAP2_ERR_OPERATION_DENIED);
++      DAILY_CONFIRM();
+     }
+   } else {
+     //   b) Else (implying the pin_uv_auth_param parameter is not present)
+     //     1. [ALWAYS TRUE] If the "up" bit is false in the response :
+-    WAIT(CTAP2_ERR_OPERATION_DENIED);
++    DAILY_CONFIRM();
+   }
+   //     c) [N/A] Set the "up" bit to true in the response
+@@ -2027,8 +2029,5 @@
+   // 1. If authenticator supports clientPin features and the platform sends a zero length pin_uv_auth_param
+   if ((ga_state.parsed_params & PARAM_PIN_UV_AUTH_PARAM) && ga.pin_uv_auth_param_len == 0) {
+-    // a. Request evidence of user interaction in an authenticator-specific way (e.g., flash the LED light).
+-    // b. If the user declines permission, or the operation times out, then end the operation by returning
+-    //    CTAP2_ERR_OPERATION_DENIED.
+-    WAIT(CTAP2_ERR_OPERATION_DENIED);
++    DAILY_CONFIRM();
+     // c. If evidence of user interaction is provided in this step then return either CTAP2_ERR_PIN_NOT_SET
+     //    if PIN is not set or CTAP2_ERR_PIN_INVALID if PIN has been set.
+@@ -2184,9 +2183,9 @@
+     if (ga_state.parsed_params & PARAM_PIN_UV_AUTH_PARAM) {
+       if (!cp_get_user_present_flag_value()) {
+-        WAIT(CTAP2_ERR_OPERATION_DENIED);
++        DAILY_CONFIRM();
+       }
+     } else {
+       //    b) Else (implying the pin_uv_auth_param parameter is not present):
+-      WAIT(CTAP2_ERR_OPERATION_DENIED);
++      DAILY_CONFIRM();
+     }
+     //    c) Set the "up" bit to true in the response.
+@@ -3248,5 +3247,5 @@
+ static uint8_t ctap_selection(void) {
+   ctap_req_lifetime_end();
+-  WAIT(CTAP2_ERR_USER_ACTION_TIMEOUT);
++  DAILY_CONFIRM();
+   return 0;
+ }
+@@ -3260,4 +3259,8 @@
+   start_blinking(0);
+   while (get_touch_result() != TOUCH_LONG) {
++    if (!device_usb_ready()) {
++      stop_blinking();
++      return CTAP2_ERR_KEEPALIVE_CANCEL;
++    }
+     if (get_touch_result() == TOUCH_SHORT) set_touch_result(TOUCH_NO);
+     send_keepalive_during_processing(current_cmd_src == CTAP_SRC_HID ? WAIT_ENTRY_CTAPHID : WAIT_ENTRY_CCID);
+@@ -3291,4 +3294,5 @@
+     return CTAP2_ERR_NOT_ALLOWED;
+   }
++  board_begin_reset_touch();
+   if (ctap_config_long_touch_reset_enabled()) {
+     uint8_t ret = ctap_wait_for_long_reset_touch();
+--- a/openpgp.c
++++ b/openpgp.c
+@@ -6,4 +6,5 @@
+ #include <device-config.h>
+ #include <device.h>
++#include <reset-touch.h>
+ #include <ecc.h>
+ #include <key.h>
+@@ -1687,4 +1688,5 @@
+ static int openpgp_activate(const CAPDU *capdu, RAPDU *rapdu) {
+   if (P1 != 0x00 || P2 != 0x00) EXCEPT(SW_WRONG_P1P2);
++  if (!board_confirm_applet_reset()) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+   return openpgp_install(1);
+ }
+--- a/piv.c
++++ b/piv.c
+@@ -8,4 +8,5 @@
+ #include <device-config.h>
+ #include <device.h>
++#include <reset-touch.h>
+ #include <ecc.h>
+ #include <key.h>
+@@ -2646,4 +2647,5 @@
+   if (LC != 0) EXCEPT(SW_WRONG_LENGTH);
+   if (pin_get_retries(&pin) > 0 || pin_get_retries(&puk) > 0) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
++  if (!board_confirm_applet_reset()) EXCEPT(SW_SECURITY_STATUS_NOT_SATISFIED);
+   return piv_install(1);
+ }

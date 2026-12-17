@@ -1,113 +1,89 @@
-#include "main.h"
-#include <common.h>
-#include <fs.h>
-#include <memzero.h>
+// SPDX-License-Identifier: Apache-2.0
 #include <nrf_nvmc.h>
 #include <nrfx_nvmc.h>
+#include <device-config.h>
+#include <fs.h>
+#include <lfs_init.h>
+#include <platform-config.h>
 #include <stdalign.h>
 #include <string.h>
 
-#define FLASH_PAGE_SIZE (nrfx_nvmc_flash_page_size_get())
-#define LOOKAHEAD_SIZE 16
-#define CACHE_SIZE 128
-#define WRITE_SIZE 4
-#define READ_SIZE 1
-#define FS_BASE (&_lfs_begin)
-#define FS_END (&_lfs_end)
-#define FLASH_ADDR(b, o) (FS_BASE + (b)*FLASH_PAGE_SIZE + (o))
-// #define FLASH_ADDR2BLOCK(a) (((a) & ~0x8000000u) / FLASH_PAGE_SIZE)
+extern uint8_t _lfs_begin[], _lfs_end[];
+#define CONFIG_PATH "platform.cfg"
 
 static struct lfs_config config;
-static uint8_t read_buffer[CACHE_SIZE];
-static uint8_t prog_buffer[CACHE_SIZE];
-static alignas(4) uint8_t lookahead_buffer[LOOKAHEAD_SIZE];
+static alignas(4) uint8_t read_buffer[LFS_CACHE_SIZE];
+static alignas(4) uint8_t prog_buffer[LFS_CACHE_SIZE];
+static alignas(4) uint8_t lookahead_buffer[16];
+static uint8_t config_page[PLATFORM_CONFIG_PAGE_SIZE];
 
-// Provided by the linker script
-extern uint8_t _lfs_begin;
-extern uint8_t _lfs_end;
+static bool valid_range(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, lfs_size_t size) {
+    return block < c->block_count && off <= c->block_size && size <= c->block_size - off;
+}
 
-int block_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *buffer, lfs_size_t size) {
-    (void)c;
-
-    // DBG_MSG("blk %d @ %p len %u buf %p\r\n", block, (void *)FLASH_ADDR(block, off), size, buffer);
-    memcpy(buffer, (const void *)FLASH_ADDR(block, off), size);
+static int block_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, void *buf, lfs_size_t len) {
+    if (!valid_range(c, block, off, len)) return LFS_ERR_IO;
+    memcpy(buf, _lfs_begin + block * c->block_size + off, len);
     return 0;
 }
 
-int block_prog(const struct lfs_config *c, lfs_block_t block,
-               lfs_off_t off, const void *buffer, lfs_size_t size) {
-    (void)c;
-    // DBG_MSG("blk %d @ %p len %u buf %p\r\n", block, (void *)FLASH_ADDR(block, off), size, buffer);
+static int block_prog(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, const void *buf, lfs_size_t len) {
+    if (!valid_range(c, block, off, len) || ((off | len) & 3u)) return LFS_ERR_IO;
+    uint8_t *addr = _lfs_begin + block * c->block_size + off;
+    nrf_nvmc_write_words((uintptr_t)addr, buf, len / 4);
+    return memcmp(addr, buf, len) == 0 ? 0 : LFS_ERR_CORRUPT;
+}
 
-    LFS_ASSERT(size % 4 == 0);
+static int block_erase(const struct lfs_config *c, lfs_block_t block) {
+    if (block >= c->block_count) return LFS_ERR_IO;
+    uintptr_t addr = (uintptr_t)_lfs_begin + block * c->block_size;
+    return nrfx_nvmc_page_erase(addr) == NRFX_SUCCESS ? 0 : LFS_ERR_IO;
+}
 
-    nrf_nvmc_mode_set(NRF_NVMC, NRF_NVMC_MODE_WRITE);
-
-    // Program 32 bit words
-    uint32_t *src = (uint32_t *)buffer;
-    uint32_t dst = (uint32_t)FLASH_ADDR(block, off);
-    nrf_nvmc_write_words(dst, src, size / 4);
-
-    nrf_nvmc_mode_set(NRF_NVMC, NRF_NVMC_MODE_READONLY);
-
+static int block_sync(const struct lfs_config *c) {
+    (void)c; // Both NVMC operations above are synchronous.
     return 0;
 }
 
-int block_erase(const struct lfs_config *c, lfs_block_t block) {
-    (void)c;
-    DBG_MSG("blk %d, addr 0x%08x\r\n", block, (uint32_t)FLASH_ADDR(block, 0));
-
-    nrfx_err_t err = nrfx_nvmc_page_erase((uint32_t)FLASH_ADDR(block, 0));
-    if(err != NRFX_SUCCESS) {
-        ERR_MSG("erase block %d failed status = %d\r\n", block, err);
-        return LFS_ERR_IO;
-    }
-
-    return LFS_ERR_OK;
-}
-
-int block_sync(const struct lfs_config *c) {
-    (void)c;
+// USB descriptor requests can read configuration from IRQ context. Keep a
+// snapshot in RAM; only publish a whole page after LittleFS commits it.
+int platform_config_page_read(size_t off, void *buf, size_t len) {
+    if (!buf || off > sizeof(config_page) || len > sizeof(config_page) - off) return -1;
+    memcpy(buf, config_page + off, len);
     return 0;
 }
 
-void littlefs_init() {
-    memzero(&config, sizeof(config));
-    config.read = block_read;
-    config.prog = block_prog;
-    config.erase = block_erase;
-    config.sync = block_sync;
+int platform_config_page_write(const void *page, size_t len) {
+    if (!page || len != sizeof(config_page) || __get_IPSR()) return -1;
+    if (write_file(CONFIG_PATH, page, 0, len, 1) < 0) return -1;
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    memcpy(config_page, page, len);
+    __set_PRIMASK(mask);
+    return 0;
+}
 
-    config.read_size = READ_SIZE;
-    config.prog_size = WRITE_SIZE;
-    config.block_size = FLASH_PAGE_SIZE;
-    config.block_count = (FS_END - FS_BASE) / FLASH_PAGE_SIZE;
+int littlefs_init(void) {
+    uint32_t page_size = nrfx_nvmc_flash_page_size_get();
+    uint32_t length = (uintptr_t)_lfs_end - (uintptr_t)_lfs_begin;
+    config = (struct lfs_config){
+        .read = block_read, .prog = block_prog, .erase = block_erase, .sync = block_sync,
+        .read_size = 1, .prog_size = 4, .block_size = page_size, .block_count = length / page_size,
+        .block_cycles = 100000, .cache_size = LFS_CACHE_SIZE, .lookahead_size = sizeof(lookahead_buffer),
+        .read_buffer = read_buffer, .prog_buffer = prog_buffer, .lookahead_buffer = lookahead_buffer,
+    };
 
-    config.block_cycles = 100000;
-    config.cache_size = CACHE_SIZE;
-    config.lookahead_size = LOOKAHEAD_SIZE;
-    config.read_buffer = read_buffer;
-    config.prog_buffer = prog_buffer;
-    config.lookahead_buffer = lookahead_buffer;
-
-    DBG_MSG("Flash base %p, end %p, %u blocks (%u bytes)\r\n", FS_BASE, FS_END, config.block_count, FLASH_PAGE_SIZE);
-
-    int err;
-    for(int retry = 0; retry < 3; retry++) {
-        err = fs_mount(&config);
-        if(!err) {
-            DBG_MSG("Mounted littlefs\r\n");
-            return;
+    // Mount failure is not proof of a blank device. Never format non-erased
+    // flash or let applet installation rebuild keys on a legacy filesystem.
+    if (fs_mount(&config) < 0) {
+        for (uint32_t i = 0; i < length; ++i) {
+            if (_lfs_begin[i] != 0xff) return -1;
         }
+        if (fs_format(&config) < 0 || fs_mount(&config) < 0) return -1;
+        memset(config_page, 0xff, sizeof(config_page));
+        return 0;
     }
-
-    // should happen for the first boot
-    DBG_MSG("Formating data area...\r\n");
-    fs_format(&config);
-    err = fs_mount(&config);
-    if(err) {
-        ERR_MSG("Failed to mount FS after formating\r\n");
-        for(;;)
-            ;
-    }
+    if (get_file_size(CONFIG_PATH) != sizeof(config_page) ||
+        read_file(CONFIG_PATH, config_page, 0, sizeof(config_page)) != sizeof(config_page)) return -1;
+    return device_config_is_initialized() ? 0 : -1;
 }

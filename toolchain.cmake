@@ -1,4 +1,5 @@
-option(CROSS_COMPILE "Path to cross compiler" /usr/bin/arm-none-eabi-)
+set(CROSS_COMPILE "arm-none-eabi-" CACHE STRING "Path and prefix of the Arm cross compiler")
+list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CROSS_COMPILE)
 
 set(triple arm-none-eabi)
 set(CMAKE_SYSTEM_NAME Generic)

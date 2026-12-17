@@ -15,6 +15,8 @@
 // nRF52840 Dongle (aka PCA10059)
 #define OPT_BOARD_NRF52840_DONGLE       2
 #define OPT_BOARD_PCA10059              OPT_BOARD_NRF52840_DONGLE
+// Ebyte E104-BT5040U uses the PCA10059 user button (P1.06) and LEDs.
+#define OPT_BOARD_E104_BT5040U          OPT_BOARD_NRF52840_DONGLE
 //--------------------------------------------------------------------+
 
 #if CFG_BOARD == OPT_BOARD_NRF52840_DONGLE

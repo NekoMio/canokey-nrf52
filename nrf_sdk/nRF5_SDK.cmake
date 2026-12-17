@@ -58,6 +58,7 @@ set(NRF5_SDK_DRIVER_SOURCES
     ${NRF5_SDK_DIR}/modules/nrfx/drivers/src/nrfx_uart.c
     ${NRF5_SDK_DIR}/modules/nrfx/drivers/src/nrfx_uarte.c
     ${NRF5_SDK_DIR}/modules/nrfx/drivers/src/nrfx_rng.c
+    ${NRF5_SDK_DIR}/modules/nrfx/drivers/src/nrfx_usbd.c
     ${NRF5_SDK_DIR}/modules/nrfx/drivers/src/nrfx_nvmc.c
     ${NRF5_SDK_DIR}/modules/nrfx/drivers/src/prs/nrfx_prs.c
     ${NRF5_SDK_DIR}/modules/nrfx/soc/nrfx_atomic.c

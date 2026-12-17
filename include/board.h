@@ -21,7 +21,6 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  * THE SOFTWARE.
  *
- * This file is part of the TinyUSB stack.
  */
 
 /** \ingroup group_demo
@@ -42,8 +41,9 @@ extern "C" {
 
 #define CFG_BOARD_UART_BAUDRATE 115200
 
-// Initialize on-board peripherals : led, button, uart and USB
+// Initialize clocks, LEDs, button, UART, timers, RNG and power.
 void board_init(void);
+void board_usb_poll(void);
 
 // Write data to UART
 int board_uart_write(void const *buf, int len);
@@ -58,10 +58,6 @@ extern nrfx_timer_t m_timer_timeout;
 // Timer handlers
 void timer_touch_handler(nrf_timer_event_t event_type, void * p_context);
 void timer_timeout_handler(nrf_timer_event_t event_type, void * p_context);
-
-// RNG event handler
-extern volatile uint32_t rng_data_word, rng_count;
-void rng_event_handler(uint8_t rng_data);
 
 #ifdef __cplusplus
 }

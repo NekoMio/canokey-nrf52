@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# Include before adding Core, then apply the same policy to the firmware and host tests.
+option(CANOKEY_DAILY_TOUCHLESS "Experimental: automatically confirm FIDO operations except reset" OFF)
+if(CANOKEY_DAILY_TOUCHLESS)
+    if(ENABLE_BYPASS_USER_PRESENCE OR ENABLE_DUMB_DONGLE OR ENABLE_TESTS OR ENABLE_FUZZING OR ENABLE_APDU_REPLAY)
+        message(FATAL_ERROR "Daily touchless mode requires real physical reset confirmation")
+    endif()
+    message(WARNING "Experimental firmware: FIDO user presence is automatic except for reset. Do not use for sensitive accounts.")
+    set(PRODUCT_NAME "CanoKey Auto-UP")
+    set(ENABLE_PASS 0)
+    set(ENABLE_IFACE_KBDHID 0)
+endif()
+
+function(apply_presence_policy)
+    if(NOT CANOKEY_DAILY_TOUCHLESS)
+        return()
+    endif()
+    # Core's global bypass also suppresses factory and CTAP reset checks. Instead
+    # patch only the audited applet sources in the build tree, never the submodule.
+    find_program(PATCH_EXECUTABLE patch REQUIRED)
+    set(patch_file "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/daily-touchless.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch_file}")
+    set(overlay "${CMAKE_CURRENT_BINARY_DIR}/daily-touchless")
+    get_target_property(core_dir canokey-core SOURCE_DIR)
+    get_target_property(sources canokey-core SOURCES)
+    foreach(app admin ctap openpgp piv)
+        set(dir "${core_dir}/applets/${app}")
+        set(original "${dir}/${app}.c")
+        if(NOT original IN_LIST sources)
+            message(FATAL_ERROR "Unexpected Core layout: review presence policy for ${app}")
+        endif()
+        configure_file("${original}" "${overlay}/${app}.c" COPYONLY)
+        list(REMOVE_ITEM sources "${original}")
+        list(APPEND sources "${overlay}/${app}.c")
+        # OpenPGP's local "key.h" is different from Core's public <key.h>.
+        set_source_files_properties("${overlay}/${app}.c" TARGET_DIRECTORY canokey-core
+            PROPERTIES COMPILE_OPTIONS "-iquote${dir}")
+    endforeach()
+    execute_process(COMMAND "${PATCH_EXECUTABLE}" -p1 -F0 --batch --forward -i "${patch_file}"
+        WORKING_DIRECTORY "${overlay}" RESULT_VARIABLE result)
+    if(NOT result STREQUAL "0")
+        message(FATAL_ERROR "Cannot apply daily-touchless.patch; review the Core reset paths")
+    endif()
+    set_property(TARGET canokey-core PROPERTY SOURCES "${sources}")
+    target_include_directories(canokey-core PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../include")
+    target_compile_definitions(canokey-core PUBLIC CANOKEY_DAILY_TOUCHLESS=1)
+endfunction()

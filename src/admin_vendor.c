@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <board.h>
 #include <device.h>
-#include <globals.h>
-#include <tusb.h>
+#include <string.h>
 #include <admin.h>
 #include <git-rev.h>
 
@@ -48,7 +47,8 @@ int admin_vendor_hw_sn(const CAPDU *capdu, RAPDU *rapdu) {
   UNUSED(capdu);
 
   const size_t snlen = 8;
-  memcpy(RDATA, NRF_FICR->DEVICEID, snlen);
+  const uint32_t id[] = {NRF_FICR->DEVICEID[0], NRF_FICR->DEVICEID[1]};
+  memcpy(RDATA, id, snlen);
   LL = snlen;
   if (LL > LE) LL = LE;
 
@@ -80,6 +80,7 @@ int admin_vendor_specific(const CAPDU *capdu, RAPDU *rapdu) {
       EXCEPT(SW_WRONG_P1P2);
     break;
 
+#ifdef BSP_SELF_PINRESET_PIN
   case VENDOR_DFU:
     if (P2 != VENDOR_DFU) EXCEPT(SW_WRONG_P1P2);
     DBG_MSG("Entering DFU\n");
@@ -87,6 +88,7 @@ int admin_vendor_specific(const CAPDU *capdu, RAPDU *rapdu) {
     ERR_MSG("Failed to enter DFU\n");
     for (;;)
       ;
+#endif
 
   default:
     EXCEPT(SW_WRONG_P1P2);
@@ -103,8 +105,10 @@ void EnableRDP() {
   }
 }
 
-void EnterDFUBootloader() {
+#ifdef BSP_SELF_PINRESET_PIN
+void EnterDFUBootloader(void) {
   nrf_gpio_cfg_output(BSP_SELF_PINRESET_PIN);
   nrf_gpio_pin_clear(BSP_SELF_PINRESET_PIN);
 }
+#endif
 
