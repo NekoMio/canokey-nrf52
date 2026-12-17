@@ -51,6 +51,14 @@ If the compiler is not on `PATH`, pass `-DCROSS_COMPILE=/path/to/bin/arm-none-ea
 
 Enter DFU mode and copy `build/nrf-dev/canokey_flash.uf2` to the UF2 volume **only after checking board, layout and storage**. Do not disconnect power during first initialization. `canokey.hex` and the ELF `canokey` are also available in that build directory.
 
+## CryptoCell CC310
+
+Hardware acceleration is enabled by default. Use `-DENABLE_CC310=OFF` for a software-only comparison build. Both builds require GNU `patch` for `cmake/checked-ecc.patch`, applied to build-directory copies only. `-DENABLE_DEBUG_OUTPUT=ON` enables CC310 diagnostics without upstream Core's private-key dumps. Keep diagnostics off for real credentials.
+
+PSA entropy comes directly from the bias-corrected Nordic RNG. A timeout returns an entropy error to PSA; if Core's void random-byte API exhausts both sources, the device resets rather than returning partial data.
+
+SHA-1 and SHA-256 use CC310 only when the full message fits in the caller's context, so a failed hardware operation can be replayed in software. Longer messages switch to software streaming. For AES-128 ECB/CBC, a hardware failure resumes in software at the first uncommitted block. Only CTAP, PIV and OpenPGP use the X-only ECDH shortcut; the public short-Weierstrass `ecdh()` still returns both coordinates.
+
 ## E104-BT5040U: optional automatic FIDO confirmation
 
 The function button is P1.06, not the reset switch. The board alias alone keeps normal physical confirmation. For the experimental **daily touchless** profile install GNU `patch` and build separately:
@@ -93,6 +101,8 @@ ctest --test-dir build/storage --output-on-failure
 ```
 
 This checks blank initialization, refusal of unknown/legacy storage and bad configuration CRC, provisioning, serial write protection and persistence of the CTAP key-handle key across remount. It does **not** simulate Nordic USB, timing or hardware entropy.
+
+With the Nordic SDK headers installed, CTest also runs `cc310`: simulated hardware failures for SHA/HMAC and in-place AES, abandoned hash contexts, SM2 allocation accounting and the two ECDH output conventions. This test links the real software crypto backend, not the ARM hardware library.
 
 For simulated automatic registration, signing, UV enforcement, reset timeouts and fresh short/long press checks, repeat the host build with `cmake -S tests -B build/test-e104 -DCANOKEY_DAILY_TOUCHLESS=ON`, then build and run CTest in `build/test-e104`. The button events and clock are simulated.
 

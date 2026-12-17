@@ -13,13 +13,19 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <mbedtls/private/bignum.h>
 #include <mbedtls/private/ecdsa.h>
 #include <mbedtls/private/ecp.h>
 #include <mbedtls/private/rsa.h>
+#include <mbedtls/private/sha1.h>
+#include <mbedtls/private/sha256.h>
+#include <mbedtls/private/sha512.h>
 
+#include <psa/crypto.h>
+#ifdef ENABLE_CC310
 #include <crys_common.h>
 #include <crys_ec_edw_api.h>
 #include <crys_ec_mont_api.h>
@@ -34,14 +40,15 @@
 #include <crys_rsa_build.h>
 #include <crys_rsa_kg.h>
 #include <crys_rsa_prim.h>
-#include <psa/crypto.h>
 #include <sns_silib.h>
 #include <ssi_aes.h>
+#endif
 
 /* External SM2 signer defined in canokey-crypto/src/ecc.c */
 extern int sm2_mbedtls_dsa_sign(uint32_t algo, mbedtls_mpi *key, const uint8_t *msg, size_t msg_len, uint8_t *sig,
                                 size_t *sig_len);
 
+#ifdef ENABLE_CC310
 static bool cc310_ready;
 static bool cc310_busy;
 static CRYS_RND_State_t rnd_state;
@@ -151,6 +158,8 @@ void cc310_init(void) {
 /* key generation)                                                            */
 /* ========================================================================== */
 
+#endif
+
 static const uint8_t sw_ecp_grp_id[] = {
     [SECP256R1] = MBEDTLS_ECP_DP_SECP256R1,
     [SECP256K1] = MBEDTLS_ECP_DP_SECP256K1,
@@ -198,10 +207,42 @@ static int sw_load_group(mbedtls_ecp_group *grp, key_type_t type) {
         }
         grp->pbits = mbedtls_mpi_bitlen(&grp->P);
         grp->nbits = mbedtls_mpi_bitlen(&grp->N);
-        grp->h = 1;
+        // h == 1 means static limb storage to TF-PSA, not the curve cofactor.
+        // All seven MPIs above are heap-owned; retain group_init's h == 0.
         return 0;
     }
     return mbedtls_ecp_group_load(grp, sw_ecp_grp_id[type]) == 0 ? 0 : -1;
+}
+
+// SM2 needs (1 + d) to be invertible. Exclude n - 1 as well as 0 and n.
+static int check_scalar(key_type_t type, const mbedtls_ecp_group *grp, const mbedtls_mpi *d) {
+    if (mbedtls_ecp_check_privkey(grp, d) != 0) return -1;
+    if (type != SM2) return 0;
+    mbedtls_mpi limit;
+    mbedtls_mpi_init(&limit);
+    int ok = mbedtls_mpi_sub_int(&limit, &grp->N, 1) == 0 && mbedtls_mpi_cmp_mpi(d, &limit) < 0;
+    mbedtls_mpi_free(&limit);
+    return ok ? 0 : -1;
+}
+
+int K__short_weierstrass_complete_key(key_type_t type, ecc_key_t *key) {
+    mbedtls_ecp_group grp;
+    mbedtls_ecp_point pub;
+    mbedtls_mpi d;
+    mbedtls_ecp_group_init(&grp);
+    mbedtls_ecp_point_init(&pub);
+    mbedtls_mpi_init(&d);
+    size_t len = PRIVATE_KEY_LENGTH[type];
+    int ok = sw_load_group(&grp, type) == 0 && mbedtls_mpi_read_binary(&d, key->pri, len) == 0 &&
+             check_scalar(type, &grp, &d) == 0 &&
+             mbedtls_ecp_mul(&grp, &pub, &d, &grp.G, mbedtls_rnd, NULL) == 0 &&
+             mbedtls_mpi_write_binary(&pub.X, key->pub, len) == 0 &&
+             mbedtls_mpi_write_binary(&pub.Y, key->pub + len, len) == 0;
+    if (!ok) memzero(key->pub, 2 * len);
+    mbedtls_mpi_free(&d);
+    mbedtls_ecp_point_free(&pub);
+    mbedtls_ecp_group_free(&grp);
+    return ok ? 0 : -1;
 }
 
 static int sw_short_weierstrass_generate(key_type_t type, ecc_key_t *key) {
@@ -214,7 +255,7 @@ static int sw_short_weierstrass_generate(key_type_t type, ecc_key_t *key) {
     mbedtls_mpi_init(&d);
 
     if (sw_load_group(&grp, type) != 0) goto cleanup;
-    if (mbedtls_ecp_gen_privkey(&grp, &d, mbedtls_rnd, NULL) != 0) goto cleanup;
+    if (mbedtls_ecp_gen_privkey(&grp, &d, mbedtls_rnd, NULL) != 0 || check_scalar(type, &grp, &d) != 0) goto cleanup;
     if (mbedtls_ecp_mul(&grp, &pub, &d, &grp.G, mbedtls_rnd, NULL) != 0) goto cleanup;
     size_t key_len = PRIVATE_KEY_LENGTH[type];
     if (mbedtls_mpi_write_binary(&d, key->pri, key_len) != 0 ||
@@ -240,7 +281,7 @@ static int sw_short_weierstrass_verify_private_key(key_type_t type, const ecc_ke
 
     if (sw_load_group(&grp, type) == 0 &&
         mbedtls_mpi_read_binary(&d, key->pri, PRIVATE_KEY_LENGTH[type]) == 0 &&
-        mbedtls_ecp_check_privkey(&grp, &d) == 0) {
+        check_scalar(type, &grp, &d) == 0) {
         res = 1;
     }
 
@@ -251,14 +292,16 @@ static int sw_short_weierstrass_verify_private_key(key_type_t type, const ecc_ke
 
 static int sw_short_weierstrass_sign(key_type_t type, const ecc_key_t *key,
                                      const uint8_t *data_or_digest, size_t len, uint8_t *sig) {
+    if (!data_or_digest || !len) return -1;
     if (type == SM2) {
         mbedtls_mpi bn;
         mbedtls_mpi_init(&bn);
-        mbedtls_mpi_read_binary(&bn, key->pri, PRIVATE_KEY_LENGTH[type]);
         size_t sig_len = 64;
-        int ret = sm2_mbedtls_dsa_sign(0, &bn, data_or_digest, len, sig, &sig_len);
+        int ok = mbedtls_mpi_read_binary(&bn, key->pri, PRIVATE_KEY_LENGTH[type]) == 0 &&
+                 sm2_mbedtls_dsa_sign(0, &bn, data_or_digest, len, sig, &sig_len) == 0 && sig_len == 64;
         mbedtls_mpi_free(&bn);
-        return ret;
+        if (!ok) memzero(sig, 64);
+        return ok ? 0 : -1;
     }
 
     int ret = -1;
@@ -275,12 +318,12 @@ static int sw_short_weierstrass_sign(key_type_t type, const ecc_key_t *key,
         goto cleanup;
     }
 
-    int sign_err;
-    if (type == SECP521R1) {
-        sign_err = mbedtls_ecdsa_sign(&grp, &r, &s, &d, data_or_digest + 1, key_len - 1, mbedtls_rnd, NULL);
-    } else {
-        sign_err = mbedtls_ecdsa_sign(&grp, &r, &s, &d, data_or_digest, key_len, mbedtls_rnd, NULL);
+    // Core left-pads SHA-512 for P-521. Do not truncate raw, shorter digests.
+    if (type == SECP521R1 && len == key_len && data_or_digest[0] == 0) {
+        ++data_or_digest;
+        --len;
     }
+    int sign_err = mbedtls_ecdsa_sign(&grp, &r, &s, &d, data_or_digest, len, mbedtls_rnd, NULL);
     if (sign_err != 0 ||
         mbedtls_mpi_write_binary(&r, sig, key_len) != 0 ||
         mbedtls_mpi_write_binary(&s, sig + key_len, key_len) != 0) {
@@ -296,35 +339,18 @@ cleanup:
     return ret;
 }
 
-static int sw_short_weierstrass_ecdh(key_type_t type, const uint8_t *priv_key,
-                                     const uint8_t *receiver_pub_key, uint8_t *out) {
-    int ret = -1;
-    mbedtls_mpi d;
-    mbedtls_ecp_group grp;
-    mbedtls_ecp_point pnt;
-    mbedtls_mpi_init(&d);
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_ecp_point_init(&pnt);
-
-    size_t key_len = PRIVATE_KEY_LENGTH[type];
-    if (sw_load_group(&grp, type) != 0 ||
-        mbedtls_mpi_read_binary(&d, priv_key, key_len) != 0 ||
-        mbedtls_mpi_read_binary(&pnt.X, receiver_pub_key, key_len) != 0 ||
-        mbedtls_mpi_read_binary(&pnt.Y, receiver_pub_key + key_len, key_len) != 0 ||
-        mbedtls_mpi_lset(&pnt.Z, 1) != 0 ||
-        mbedtls_ecp_check_pubkey(&grp, &pnt) != 0 ||
-        mbedtls_ecp_mul(&grp, &pnt, &d, &pnt, mbedtls_rnd, NULL) != 0 ||
-        mbedtls_mpi_write_binary(&pnt.X, out, key_len) != 0 ||
-        mbedtls_mpi_write_binary(&pnt.Y, out + key_len, key_len) != 0) {
-        goto cleanup;
+// CanoKey uses big-endian scalars and coordinates, unlike RFC 7748.
+static void normalize_x25519(uint8_t sk[32], uint8_t pk[32]) {
+    sk[31] &= 248;
+    sk[0] = (sk[0] & 127) | 64;
+    pk[0] &= 127;
+    // Decode noncanonical u >= 2^255 - 19 as required by RFC 7748.
+    unsigned i = 1;
+    while (i < 31 && pk[i] == 0xff) ++i;
+    if (pk[0] == 127 && i == 31 && pk[31] >= 237) {
+        memset(pk, 0, 31);
+        pk[31] -= 237;
     }
-    ret = 0;
-
-cleanup:
-    mbedtls_mpi_free(&d);
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_ecp_point_free(&pnt);
-    return ret;
 }
 
 static void sw_x25519(K__x25519_key shared_secret, const K__x25519_key private_key,
@@ -338,23 +364,30 @@ static void sw_x25519(K__x25519_key shared_secret, const K__x25519_key private_k
     mbedtls_ecp_group_init(&cv25519);
     mbedtls_mpi_init(&sk);
 
-    mbedtls_ecp_group_load(&cv25519, MBEDTLS_ECP_DP_CURVE25519);
-    mbedtls_mpi_read_binary(&base.X, public_key, 32);
-    mbedtls_mpi_free(&base.Y);
-    mbedtls_mpi_lset(&base.Z, 1);
-    mbedtls_mpi_read_binary(&sk, private_key, 32);
-    mbedtls_ecp_mul(&cv25519, &pub, &sk, &base, mbedtls_rnd, NULL);
-    mbedtls_mpi_write_binary(&pub.X, shared_secret, 32);
+    uint8_t scalar[32], u[32];
+    memcpy(scalar, private_key, 32);
+    memcpy(u, public_key, 32);
+    normalize_x25519(scalar, u);
+    if (mbedtls_ecp_group_load(&cv25519, MBEDTLS_ECP_DP_CURVE25519) != 0 ||
+        mbedtls_mpi_read_binary(&base.X, u, 32) != 0 ||
+        mbedtls_mpi_lset(&base.Z, 1) != 0 || mbedtls_mpi_read_binary(&sk, scalar, 32) != 0 ||
+        mbedtls_ecp_mul(&cv25519, &pub, &sk, &base, mbedtls_rnd, NULL) != 0 ||
+        mbedtls_mpi_write_binary(&pub.X, shared_secret, 32) != 0) memzero(shared_secret, 32);
 
+    memzero(scalar, sizeof(scalar));
     mbedtls_ecp_point_free(&base);
     mbedtls_ecp_point_free(&pub);
     mbedtls_ecp_group_free(&cv25519);
     mbedtls_mpi_free(&sk);
 }
 
-static void sw_ed25519_publickey(const K__ed25519_secret_key sk, K__ed25519_public_key pk) {
+static int sw_ed25519_publickey(const K__ed25519_secret_key sk, K__ed25519_public_key pk) {
     uint8_t digest[SHA512_DIGEST_LENGTH];
-    sha512_raw(sk, sizeof(K__ed25519_secret_key), digest);
+    if (mbedtls_sha512(sk, 32, digest, 0) != 0) {
+        memzero(pk, 32);
+        memzero(digest, sizeof(digest));
+        return -1;
+    }
     digest[0] &= 248;
     digest[31] &= 127;
     digest[31] |= 64;
@@ -366,36 +399,28 @@ static void sw_ed25519_publickey(const K__ed25519_secret_key sk, K__ed25519_publ
     mbedtls_ecp_point_init(&P);
     mbedtls_mpi_init(&s);
 
-    mbedtls_ecp_group_load(&ed25519, MBEDTLS_ECP_DP_ED25519);
-    mbedtls_mpi_read_binary_le(&s, digest, 32);
-    mbedtls_ecp_mul(&ed25519, &P, &s, &ed25519.G, mbedtls_rnd, NULL);
-    mbedtls_mpi_write_binary_le(&P.Y, pk, 32);
-    if (mbedtls_mpi_get_bit(&P.X, 0)) pk[31] |= 0x80;
+    int ok = mbedtls_ecp_group_load(&ed25519, MBEDTLS_ECP_DP_ED25519) == 0 &&
+             mbedtls_mpi_read_binary_le(&s, digest, 32) == 0 &&
+             mbedtls_ecp_mul(&ed25519, &P, &s, &ed25519.G, mbedtls_rnd, NULL) == 0 &&
+             mbedtls_mpi_write_binary_le(&P.Y, pk, 32) == 0;
+    if (!ok) memzero(pk, 32);
+    else if (mbedtls_mpi_get_bit(&P.X, 0)) pk[31] |= 0x80;
 
     mbedtls_ecp_point_free(&P);
     mbedtls_mpi_free(&s);
     mbedtls_ecp_group_free(&ed25519);
     memzero(digest, sizeof(digest));
+    return ok ? 0 : -1;
 }
 
 static void sw_ed25519_sign(const unsigned char *m, size_t mlen, const K__ed25519_secret_key sk,
                             K__ed25519_signature rs) {
     uint8_t digest[SHA512_DIGEST_LENGTH];
-    sha512_raw(sk, sizeof(K__ed25519_secret_key), digest);
-    digest[0] &= 248;
-    digest[31] &= 127;
-    digest[31] |= 64;
-
     mbedtls_ecp_group ed25519;
     mbedtls_ecp_group_init(&ed25519);
-    mbedtls_ecp_group_load(&ed25519, MBEDTLS_ECP_DP_ED25519);
-
-    sha512_ctx_t sha512_ctx;
+    mbedtls_sha512_context hash;
+    mbedtls_sha512_init(&hash);
     uint8_t nonce_hash[SHA512_DIGEST_LENGTH];
-    sha512_init(&sha512_ctx);
-    sha512_update(&sha512_ctx, digest + 32, 32);
-    sha512_update(&sha512_ctx, m, mlen);
-    sha512_final(&sha512_ctx, nonce_hash);
 
     mbedtls_mpi r, k, s;
     mbedtls_ecp_point p;
@@ -404,29 +429,31 @@ static void sw_ed25519_sign(const unsigned char *m, size_t mlen, const K__ed2551
     mbedtls_mpi_init(&s);
     mbedtls_ecp_point_init(&p);
 
-    mbedtls_mpi_read_binary_le(&r, nonce_hash, 64);
-    mbedtls_mpi_mod_mpi(&r, &r, &ed25519.N);
-    mbedtls_ecp_mul(&ed25519, &p, &r, &ed25519.G, mbedtls_rnd, NULL);
-    mbedtls_mpi_write_binary_le(&p.Y, rs, 32);
-    if (mbedtls_mpi_get_bit(&p.X, 0)) rs[31] |= 0x80;
-
     K__ed25519_public_key pub;
-    K__ed25519_publickey(sk, pub);
-
-    sha512_init(&sha512_ctx);
-    sha512_update(&sha512_ctx, rs, 32);
-    sha512_update(&sha512_ctx, pub, 32);
-    sha512_update(&sha512_ctx, m, mlen);
-    sha512_final(&sha512_ctx, nonce_hash);
-
-    mbedtls_mpi_read_binary_le(&k, nonce_hash, 64);
-    mbedtls_mpi_mod_mpi(&k, &k, &ed25519.N);
-    mbedtls_mpi_read_binary_le(&s, digest, 32);
-    mbedtls_mpi_mul_mpi(&k, &k, &s);
-    mbedtls_mpi_mod_mpi(&k, &k, &ed25519.N);
-    mbedtls_mpi_add_mpi(&k, &k, &r);
-    mbedtls_mpi_mod_mpi(&k, &k, &ed25519.N);
-    mbedtls_mpi_write_binary_le(&k, rs + 32, 32);
+    int ret = -1;
+    if (mbedtls_sha512(sk, 32, digest, 0) != 0 ||
+        mbedtls_ecp_group_load(&ed25519, MBEDTLS_ECP_DP_ED25519) != 0 ||
+        mbedtls_sha512_starts(&hash, 0) != 0 || mbedtls_sha512_update(&hash, digest + 32, 32) != 0 ||
+        mbedtls_sha512_update(&hash, m, mlen) != 0 || mbedtls_sha512_finish(&hash, nonce_hash) != 0 ||
+        mbedtls_mpi_read_binary_le(&r, nonce_hash, 64) != 0 || mbedtls_mpi_mod_mpi(&r, &r, &ed25519.N) != 0 ||
+        mbedtls_ecp_mul(&ed25519, &p, &r, &ed25519.G, mbedtls_rnd, NULL) != 0 ||
+        mbedtls_mpi_write_binary_le(&p.Y, rs, 32) != 0) goto cleanup;
+    if (mbedtls_mpi_get_bit(&p.X, 0)) rs[31] |= 0x80;
+    digest[0] &= 248;
+    digest[31] &= 127;
+    digest[31] |= 64;
+    if (sw_ed25519_publickey(sk, pub) != 0 || mbedtls_sha512_starts(&hash, 0) != 0 ||
+        mbedtls_sha512_update(&hash, rs, 32) != 0 || mbedtls_sha512_update(&hash, pub, 32) != 0 ||
+        mbedtls_sha512_update(&hash, m, mlen) != 0 || mbedtls_sha512_finish(&hash, nonce_hash) != 0 ||
+        mbedtls_mpi_read_binary_le(&k, nonce_hash, 64) != 0 || mbedtls_mpi_mod_mpi(&k, &k, &ed25519.N) != 0 ||
+        mbedtls_mpi_read_binary_le(&s, digest, 32) != 0 || mbedtls_mpi_mul_mpi(&k, &k, &s) != 0 ||
+        mbedtls_mpi_mod_mpi(&k, &k, &ed25519.N) != 0 || mbedtls_mpi_add_mpi(&k, &k, &r) != 0 ||
+        mbedtls_mpi_mod_mpi(&k, &k, &ed25519.N) != 0 || mbedtls_mpi_write_binary_le(&k, rs + 32, 32) != 0)
+        goto cleanup;
+    ret = 0;
+cleanup:
+    if (ret != 0) memzero(rs, 64);
+    mbedtls_sha512_free(&hash);
 
     mbedtls_ecp_group_free(&ed25519);
     mbedtls_mpi_free(&r);
@@ -437,12 +464,37 @@ static void sw_ed25519_sign(const unsigned char *m, size_t mlen, const K__ed2551
     memzero(nonce_hash, sizeof(nonce_hash));
 }
 
+#ifndef ENABLE_CC310
+// Keep the checked software hooks even when building without the Nordic library.
+int K__short_weierstrass_generate(key_type_t type, ecc_key_t *key) {
+    return sw_short_weierstrass_generate(type, key);
+}
+int K__short_weierstrass_verify_private_key(key_type_t type, const ecc_key_t *key) {
+    return sw_short_weierstrass_verify_private_key(type, key);
+}
+int K__short_weierstrass_sign(key_type_t type, const ecc_key_t *key, const uint8_t *data, size_t len, uint8_t *sig) {
+    return sw_short_weierstrass_sign(type, key, data, len, sig);
+}
+void K__x25519(K__x25519_key out, const K__x25519_key sk, const K__x25519_key pk) {
+    sw_x25519(out, sk, pk);
+}
+void K__ed25519_publickey(const K__ed25519_secret_key sk, K__ed25519_public_key pk) {
+    sw_ed25519_publickey(sk, pk);
+}
+void K__ed25519_sign(const unsigned char *m, size_t len, const K__ed25519_secret_key sk,
+                     const K__ed25519_public_key pk, K__ed25519_signature sig) {
+    (void)pk;
+    sw_ed25519_sign(m, len, sk, sig);
+}
+#endif
+
 static int sw_rsa_export(const mbedtls_mpi *value, uint8_t *buf, size_t buf_len) {
     memset(buf, 0, buf_len);
     return mbedtls_mpi_write_binary(value, buf, buf_len);
 }
 
 static int sw_rsa_generate_key(rsa_key_t *key, uint16_t nbits) {
+    if (!key || !nbits || nbits > RSA_N_BIT_MAX || nbits % 16 != 0) return -1;
     int ret = -1;
     mbedtls_rsa_context rsa;
     mbedtls_rsa_init(&rsa);
@@ -466,6 +518,7 @@ cleanup:
 }
 
 static int sw_rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
+    if (!key || !input || !output || !key->nbits || key->nbits > RSA_N_BIT_MAX || key->nbits % 16 != 0) return -1;
     int ret = -1;
     const size_t pq_len = key->nbits / 16;
     mbedtls_rsa_context rsa;
@@ -483,7 +536,7 @@ static int sw_rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *o
         goto cleanup;
     }
     rsa.MBEDTLS_PRIVATE(len) = mbedtls_mpi_size(&rsa.MBEDTLS_PRIVATE(N));
-    if (mbedtls_rsa_check_pubkey(&rsa) != 0 ||
+    if (rsa.MBEDTLS_PRIVATE(len) != key->nbits / 8 || mbedtls_rsa_check_pubkey(&rsa) != 0 ||
         mbedtls_mpi_sub_int(&p1, &rsa.MBEDTLS_PRIVATE(P), 1) != 0 ||
         mbedtls_mpi_sub_int(&q1, &rsa.MBEDTLS_PRIVATE(Q), 1) != 0 ||
         mbedtls_mpi_mul_mpi(&phi, &p1, &q1) != 0 ||
@@ -509,6 +562,14 @@ cleanup:
 /* CC310 ECC overrides                                                        */
 /* ========================================================================== */
 
+#ifndef ENABLE_CC310
+int rsa_generate_key(rsa_key_t *key, uint16_t nbits) {
+    return sw_rsa_generate_key(key, nbits);
+}
+int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
+    return sw_rsa_private(key, input, output);
+}
+#else
 static const CRYS_ECPKI_Domain_t *cc310_ecpki_domain(key_type_t type) {
     CRYS_ECPKI_DomainID_t id;
     switch (type) {
@@ -588,6 +649,7 @@ int K__short_weierstrass_verify_private_key(key_type_t type, const ecc_key_t *ke
 int K__short_weierstrass_sign(key_type_t type, const ecc_key_t *key,
                               const uint8_t *data_or_digest, size_t len, uint8_t *sig) {
     const CRYS_ECPKI_Domain_t *domain = cc310_ready ? cc310_ecpki_domain(type) : NULL;
+    if (!data_or_digest || !len) return -1;
     if (domain == NULL) return sw_short_weierstrass_sign(type, key, data_or_digest, len, sig);
 
     const uint32_t key_len = PRIVATE_KEY_LENGTH[type];
@@ -645,12 +707,20 @@ int K__short_weierstrass_sign(key_type_t type, const ecc_key_t *key,
     return -1;
 }
 
-int K__short_weierstrass_ecdh(key_type_t type, const uint8_t *priv_key,
-                              const uint8_t *receiver_pub_key, uint8_t *out) {
-    const CRYS_ECPKI_Domain_t *domain = cc310_ready ? cc310_ecpki_domain(type) : NULL;
-    if (domain == NULL) return sw_short_weierstrass_ecdh(type, priv_key, receiver_pub_key, out);
-
+// SVDP_DH only returns X. Keep Core's full-point ecdh() and its weak backend
+// intact; only the applets that explicitly consume X use this narrower API.
+int cc310_ecdh_x(key_type_t type, const uint8_t *priv_key, const uint8_t *receiver_pub_key, uint8_t *out) {
+    if (!IS_SHORT_WEIERSTRASS(type)) return ecdh(type, priv_key, receiver_pub_key, out);
     const uint32_t key_len = PRIVATE_KEY_LENGTH[type];
+    const CRYS_ECPKI_Domain_t *domain = cc310_ready && !cc310_busy ? cc310_ecpki_domain(type) : NULL;
+    if (domain == NULL) {
+        uint8_t point[MAX_EC_PUBLIC_KEY];
+        int ret = ecdh(type, priv_key, receiver_pub_key, point);
+        if (ret == 0) memcpy(out, point, key_len);
+        memzero(point, sizeof(point));
+        return ret;
+    }
+
     /* SECP521R1 is 66 bytes; CC310 SVDP_DH requires word-aligned output size (68 bytes). */
     uint32_t aligned_len = (key_len + 3u) & ~3u;
     uint8_t pri_buf[MAX_EC_PRIVATE_KEY];
@@ -679,7 +749,7 @@ int K__short_weierstrass_ecdh(key_type_t type, const uint8_t *priv_key,
     memzero(pri_buf, sizeof(pri_buf));
     memzero(pub_buf, sizeof(pub_buf));
 
-    if (err == CRYS_OK && aligned_len >= key_len) {
+    if (err == CRYS_OK && aligned_len >= key_len && aligned_len <= sizeof(secret_buf)) {
         DBG_MSG("CC310 ecdh(%d): %lu ms\n", (int)type, CC310_TICK_ELAPSED());
         memcpy(out, secret_buf + (aligned_len - key_len), key_len);
         memzero(secret_buf, sizeof(secret_buf));
@@ -706,6 +776,7 @@ void K__x25519(K__x25519_key shared_secret, const K__x25519_key private_key,
 
     memcpy(sk_le, private_key, 32);
     memcpy(pk_le, public_key, 32);
+    normalize_x25519(sk_le, pk_le);
     swap_big_number_endian(sk_le);
     swap_big_number_endian(pk_le);
 
@@ -1094,6 +1165,7 @@ cleanup:
 }
 
 int rsa_generate_key(rsa_key_t *key, uint16_t nbits) {
+    if (!key || !nbits || nbits > RSA_N_BIT_MAX || nbits % 16 != 0) return -1;
     if (!cc310_ready) {
         return sw_rsa_generate_key(key, nbits);
     }
@@ -1297,7 +1369,8 @@ int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
         mbedtls_mpi_cmp_int(&DQ, 1) < 0 || mbedtls_mpi_cmp_mpi(&DQ, &Q) >= 0 ||
         mbedtls_mpi_cmp_int(&Qinv, 1) < 0 || mbedtls_mpi_cmp_mpi(&Qinv, &P) >= 0 ||
         mbedtls_mpi_mul_mpi(&N, &P, &Q) != 0 ||
-        mbedtls_mpi_cmp_mpi(&C, &N) >= 0) {
+        mbedtls_mpi_cmp_mpi(&C, &N) >= 0 ||
+        verify_crt_params(&P, &Q, &E, &DP, &DQ, &Qinv) != 0) {
         goto cleanup;
     }
 
@@ -1329,9 +1402,6 @@ int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
      * Mandatory CRT verification (required by rsa.h and protects against
      * inconsistent CRT imports and Bellcore faults).
      */
-    if (mbedtls_mpi_cmp_int(&C, 1) <= 0) {
-        if (verify_crt_params(&P, &Q, &E, &DP, &DQ, &Qinv) != 0) goto cleanup;
-    }
     if (mbedtls_mpi_exp_mod(&V, &M, &E, &N, NULL) != 0 ||
         mbedtls_mpi_cmp_mpi(&V, &C) != 0) {
         goto cleanup;
@@ -1389,9 +1459,19 @@ static int sw_aes128_ecb(const uint8_t *in, uint8_t *out, const uint8_t *key, ps
     return (status == PSA_SUCCESS && out_len == 16) ? 0 : -1;
 }
 
-static int cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t dir,
-                            const uint8_t *key, const uint8_t *iv,
-                            const uint8_t *in, uint8_t *out, size_t len) {
+static int sw_aes128_enc(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_ENCRYPT);
+}
+
+static int sw_aes128_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_DECRYPT);
+}
+
+// Return only bytes already committed to out. For CBC, resume_iv tracks the
+// ciphertext immediately preceding the first uncommitted input block.
+static size_t cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t dir,
+                               const uint8_t *key, uint8_t *resume_iv,
+                               const uint8_t *in, uint8_t *out, size_t len) {
     uint8_t key_ram[16];
     uint8_t iv_ram[16];
     uint8_t buf_in[256];
@@ -1399,7 +1479,7 @@ static int cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t di
     SaSiAesUserKeyData_t key_data = {.pKey = key_ram, .keySize = sizeof(key_ram)};
 
     memcpy(key_ram, key, sizeof(key_ram));
-    if (mode == SASI_AES_MODE_CBC) memcpy(iv_ram, iv, sizeof(iv_ram));
+    if (mode == SASI_AES_MODE_CBC) memcpy(iv_ram, resume_iv, sizeof(iv_ram));
 
     cc310_busy = true;
     SaSiError_t err = SaSi_AesInit(&cc310_work.aes, dir, mode, SASI_AES_PADDING_NONE);
@@ -1415,6 +1495,11 @@ static int cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t di
         memcpy(buf_in, in + off, sizeof(buf_in));
         err = SaSi_AesBlock(&cc310_work.aes, buf_in, sizeof(buf_in), buf_out);
         if (err == SASI_OK) {
+            if (mode == SASI_AES_MODE_CBC) {
+                // For in-place decryption, save ciphertext before overwriting it.
+                const uint8_t *ciphertext = dir == SASI_AES_DECRYPT ? in + off : buf_out;
+                memcpy(resume_iv, ciphertext + sizeof(buf_in) - AES_BLOCK_SIZE, AES_BLOCK_SIZE);
+            }
             memcpy(out + off, buf_out, sizeof(buf_in));
             off += sizeof(buf_in);
         }
@@ -1426,8 +1511,7 @@ static int cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t di
         err = SaSi_AesFinish(&cc310_work.aes, rem, buf_in, rem, buf_out, &out_size);
         if (err == SASI_OK && out_size == rem) {
             memcpy(out + off, buf_out, rem);
-        } else if (err == SASI_OK) {
-            err = (SaSiError_t)1u;
+            off += rem;
         }
     }
 
@@ -1439,23 +1523,15 @@ static int cc310_aes128_run(SaSiAesOperationMode_t mode, SaSiAesEncryptMode_t di
     memzero(iv_ram, sizeof(iv_ram));
     memzero(buf_in, sizeof(buf_in));
     memzero(buf_out, sizeof(buf_out));
-    return err == SASI_OK ? 0 : -1;
+    return off;
 }
 
 int aes128_enc(const uint8_t *in, uint8_t *out, const uint8_t *key) {
-    if (cc310_ready && !cc310_busy &&
-        cc310_aes128_run(SASI_AES_MODE_ECB, SASI_AES_ENCRYPT, key, NULL, in, out, AES_BLOCK_SIZE) == 0) {
-        return 0;
-    }
-    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_ENCRYPT);
+    return aes_crypt(AES_MODE_ECB, AES_OP_ENCRYPT, AES_KEY_128, key, NULL, in, out, AES_BLOCK_SIZE);
 }
 
 int aes128_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
-    if (cc310_ready && !cc310_busy &&
-        cc310_aes128_run(SASI_AES_MODE_ECB, SASI_AES_DECRYPT, key, NULL, in, out, AES_BLOCK_SIZE) == 0) {
-        return 0;
-    }
-    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_DECRYPT);
+    return aes_crypt(AES_MODE_ECB, AES_OP_DECRYPT, AES_KEY_128, key, NULL, in, out, AES_BLOCK_SIZE);
 }
 
 int aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_size,
@@ -1482,17 +1558,29 @@ int aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_siz
     if (len == 0) return 0;
     if (in == NULL || out == NULL || key == NULL || (mode == AES_MODE_CBC && iv == NULL)) return -1;
 
+    uint8_t resume_iv[AES_BLOCK_SIZE];
     if (key_size == AES_KEY_128 && cc310_ready && !cc310_busy) {
         SaSiAesEncryptMode_t dir = (operation == AES_OP_ENCRYPT) ? SASI_AES_ENCRYPT : SASI_AES_DECRYPT;
-        if (cc310_aes128_run(cc_mode, dir, key, iv, in, out, len) == 0) return 0;
+        if (mode == AES_MODE_CBC) {
+            memcpy(resume_iv, iv, sizeof(resume_iv));
+            iv = resume_iv;
+        }
+        size_t done = cc310_aes128_run(cc_mode, dir, key, resume_iv, in, out, len);
+        if (done == len) {
+            memzero(resume_iv, sizeof(resume_iv));
+            return 0;
+        }
+        in += done;
+        out += done;
+        len -= done;
     }
 
     int (*encrypt)(const uint8_t *in, uint8_t *out, const uint8_t *key);
     int (*decrypt)(const uint8_t *in, uint8_t *out, const uint8_t *key);
     switch (key_size) {
     case AES_KEY_128:
-        encrypt = aes128_enc;
-        decrypt = aes128_dec;
+        encrypt = sw_aes128_enc;
+        decrypt = sw_aes128_dec;
         break;
     case AES_KEY_192:
         encrypt = aes192_enc;
@@ -1517,260 +1605,107 @@ int aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_siz
         .encrypt = encrypt,
         .decrypt = decrypt,
     };
-    return operation == AES_OP_ENCRYPT ? block_cipher_enc(&cfg) : block_cipher_dec(&cfg);
+    int ret = operation == AES_OP_ENCRYPT ? block_cipher_enc(&cfg) : block_cipher_dec(&cfg);
+    memzero(resume_iv, sizeof(resume_iv));
+    return ret;
 }
 
 /* ========================================================================== */
 /* CC310 SHA-1 / SHA-256 overrides                                            */
 /* ========================================================================== */
 
-#define CC310_HASH_MAGIC 0x43434831u /* "CCH1" */
-#define CC310_HASH_SLOTS 4u
-#define CC310_HASH_SLOT_NONE 0xFFu
-
-/*
- * CRYS_HASHUserContext_t is 240 bytes, whereas sha1_ctx_t / sha256_ctx_t are
- * 232 bytes (psa_hash_operation_t). Also CRYS_HASH_Update forbids subsequent
- * updates after a non-64-byte-multiple chunk and requires RAM input for DMA.
- *
- * We therefore store a 72-byte wrapper inside sha*_ctx_t with a 64-byte tail
- * buffer, lazily allocating one of CC310_HASH_SLOTS hardware contexts only
- * when streaming past 64 bytes (short <= 64 B hashes use cc310_work.hash in
- * final() with zero pool allocation). If CC310 is unavailable or all slots are
- * in use prior to the first flush, we transparently migrate to PSA software.
- */
+/* Core may abandon a context without finalizing it. Keep the complete state
+ * in the caller's buffer, and only borrow the accelerator during final().
+ * Once a message no longer fits, stream it through the allocation-free TF-PSA
+ * software backend instead of losing the prefix needed to recover from DMA errors. */
 typedef struct {
-    uint32_t magic;
-    uint8_t mode;
-    uint8_t slot;
-    uint8_t tail_len;
-    uint8_t failed;
-    uint8_t tail[64];
+    uint32_t mode;
+    uint32_t used;
+    union {
+        uint8_t bytes[sizeof(psa_hash_operation_t) - 2 * sizeof(uint32_t)];
+        mbedtls_sha1_context sha1;
+        mbedtls_sha256_context sha256;
+    } state;
 } cc310_hash_ctx_t;
 
-_Static_assert(sizeof(cc310_hash_ctx_t) <= sizeof(sha1_ctx_t), "cc310_hash_ctx_t exceeds sha1_ctx_t");
-_Static_assert(sizeof(cc310_hash_ctx_t) <= sizeof(sha256_ctx_t), "cc310_hash_ctx_t exceeds sha256_ctx_t");
+#define HASH_STREAMING UINT32_MAX
+_Static_assert(sizeof(cc310_hash_ctx_t) <= sizeof(sha1_ctx_t), "SHA-1 context too small");
+_Static_assert(sizeof(cc310_hash_ctx_t) <= sizeof(sha256_ctx_t), "SHA-256 context too small");
+_Static_assert(alignof(cc310_hash_ctx_t) <= alignof(sha1_ctx_t), "SHA-1 context alignment");
+_Static_assert(alignof(cc310_hash_ctx_t) <= alignof(sha256_ctx_t), "SHA-256 context alignment");
 
-static CRYS_HASHUserContext_t hash_pool[CC310_HASH_SLOTS];
-static bool hash_slot_used[CC310_HASH_SLOTS];
-
-static psa_algorithm_t hash_mode_to_psa(uint8_t mode) {
-    return (mode == CRYS_HASH_SHA1_mode) ? PSA_ALG_SHA_1 : PSA_ALG_SHA_256;
+/* The upstream SHA API is void. If even the software backend fails, never
+ * let a caller sign or authenticate with a fabricated or partial digest. */
+static void hash_check(int status) {
+    if (status != 0) abort();
 }
 
-static void sw_psa_hash_init(psa_hash_operation_t *op, psa_algorithm_t alg) {
-    if (psa_crypto_init() != PSA_SUCCESS) return;
-    *op = psa_hash_operation_init();
-    (void)psa_hash_setup(op, alg);
-}
-
-static void sw_psa_hash_update(psa_hash_operation_t *op, const uint8_t *data, size_t len) {
-    if (len == 0) return;
-    (void)psa_hash_update(op, data, len);
-}
-
-static void sw_psa_hash_final(psa_hash_operation_t *op, uint8_t *digest, size_t digest_len) {
-    size_t out_len = 0;
-    (void)psa_hash_finish(op, digest, digest_len, &out_len);
-    memzero(op, sizeof(*op));
-}
-
-static bool cc310_hash_migrate_to_psa(void *raw_ctx, cc310_hash_ctx_t *h, const uint8_t *extra, size_t extra_len) {
-    uint8_t saved_tail[64];
-    uint8_t saved_len = h->tail_len;
-    psa_algorithm_t alg = hash_mode_to_psa(h->mode);
-    memcpy(saved_tail, h->tail, saved_len);
-
-    psa_hash_operation_t *op = (psa_hash_operation_t *)raw_ctx;
-    memzero(op, sizeof(*op));
-    sw_psa_hash_init(op, alg);
-    sw_psa_hash_update(op, saved_tail, saved_len);
-    sw_psa_hash_update(op, extra, extra_len);
-    memzero(saved_tail, sizeof(saved_tail));
-    return true;
-}
-
-static uint8_t cc310_hash_alloc_slot(CRYS_HASH_OperationMode_t mode) {
-    if (!cc310_ready || cc310_busy) return CC310_HASH_SLOT_NONE;
-    for (uint8_t i = 0; i < CC310_HASH_SLOTS; ++i) {
-        if (!hash_slot_used[i]) {
-            cc310_busy = true;
-            CRYSError_t err = CRYS_HASH_Init(&hash_pool[i], mode);
-            cc310_busy = false;
-            if (err == CRYS_OK) {
-                hash_slot_used[i] = true;
-                return i;
-            }
-            memzero(&hash_pool[i], sizeof(hash_pool[i]));
-            return CC310_HASH_SLOT_NONE;
-        }
+static void hash_start_stream(cc310_hash_ctx_t *h) {
+    if (h->mode == CRYS_HASH_SHA1_mode) {
+        mbedtls_sha1_context sw;
+        mbedtls_sha1_init(&sw);
+        hash_check(mbedtls_sha1_starts(&sw));
+        hash_check(mbedtls_sha1_update(&sw, h->state.bytes, h->used));
+        h->state.sha1 = sw;
+        mbedtls_sha1_free(&sw);
+    } else {
+        mbedtls_sha256_context sw;
+        mbedtls_sha256_init(&sw);
+        hash_check(mbedtls_sha256_starts(&sw, 0));
+        hash_check(mbedtls_sha256_update(&sw, h->state.bytes, h->used));
+        h->state.sha256 = sw;
+        mbedtls_sha256_free(&sw);
     }
-    return CC310_HASH_SLOT_NONE;
-}
-
-static void cc310_hash_free_slot(uint8_t slot) {
-    if (slot < CC310_HASH_SLOTS) {
-        memzero(&hash_pool[slot], sizeof(hash_pool[slot]));
-        hash_slot_used[slot] = false;
-    }
-}
-
-static CRYSError_t cc310_hash_feed_ram(CRYS_HASHUserContext_t *hw_ctx, const uint8_t *data, size_t len) {
-    uint8_t stage[256];
-    CRYSError_t err = CRYS_OK;
-    cc310_busy = true;
-    while (err == CRYS_OK && len > 0) {
-        size_t chunk = len > sizeof(stage) ? sizeof(stage) : len;
-        memcpy(stage, data, chunk);
-        err = CRYS_HASH_Update(hw_ctx, stage, chunk);
-        data += chunk;
-        len -= chunk;
-    }
-    cc310_busy = false;
-    memzero(stage, sizeof(stage));
-    return err;
+    h->used = HASH_STREAMING;
 }
 
 static void cc310_hash_init(void *raw_ctx, CRYS_HASH_OperationMode_t mode) {
-    if (!cc310_ready || cc310_busy) {
-        sw_psa_hash_init((psa_hash_operation_t *)raw_ctx, hash_mode_to_psa((uint8_t)mode));
-        return;
-    }
-    cc310_hash_ctx_t *h = (cc310_hash_ctx_t *)raw_ctx;
-    h->magic = CC310_HASH_MAGIC;
-    h->mode = (uint8_t)mode;
-    h->slot = CC310_HASH_SLOT_NONE;
-    h->tail_len = 0;
-    h->failed = 0;
+    cc310_hash_ctx_t *h = raw_ctx;
+    memzero(h, sizeof(*h));
+    h->mode = mode;
 }
 
 static void cc310_hash_update(void *raw_ctx, const uint8_t *data, size_t len) {
-    cc310_hash_ctx_t *h = (cc310_hash_ctx_t *)raw_ctx;
-    if (h->magic != CC310_HASH_MAGIC) {
-        sw_psa_hash_update((psa_hash_operation_t *)raw_ctx, data, len);
-        return;
-    }
-    if (len == 0 || h->failed) return;
-
-    /* Stay lazy as long as total buffered bytes <= 64. */
-    if (h->slot == CC310_HASH_SLOT_NONE && (size_t)h->tail_len + len <= sizeof(h->tail)) {
-        memcpy(h->tail + h->tail_len, data, len);
-        h->tail_len = (uint8_t)(h->tail_len + len);
-        return;
-    }
-
-    /* Exceeded 64 bytes: lazily allocate a hardware streaming slot or migrate to PSA. */
-    if (h->slot == CC310_HASH_SLOT_NONE) {
-        h->slot = cc310_hash_alloc_slot((CRYS_HASH_OperationMode_t)h->mode);
-        if (h->slot == CC310_HASH_SLOT_NONE) {
-            cc310_hash_migrate_to_psa(raw_ctx, h, data, len);
+    cc310_hash_ctx_t *h = raw_ctx;
+    if (len == 0) return;
+    if (h->used != HASH_STREAMING) {
+        if (len <= sizeof(h->state.bytes) - h->used) {
+            memcpy(h->state.bytes + h->used, data, len);
+            h->used += len;
             return;
         }
+        hash_start_stream(h);
     }
-
-    if (cc310_busy) {
-        h->failed = 1;
-        return;
-    }
-
-    CRYS_HASHUserContext_t *hw_ctx = &hash_pool[h->slot];
-
-    /* Complete and flush buffered partial block first. */
-    if (h->tail_len > 0) {
-        size_t need = sizeof(h->tail) - h->tail_len;
-        if (len < need) {
-            memcpy(h->tail + h->tail_len, data, len);
-            h->tail_len = (uint8_t)(h->tail_len + len);
-            return;
-        }
-        memcpy(h->tail + h->tail_len, data, need);
-        data += need;
-        len -= need;
-        h->tail_len = 0;
-
-        cc310_busy = true;
-        CRYSError_t err = CRYS_HASH_Update(hw_ctx, h->tail, sizeof(h->tail));
-        cc310_busy = false;
-        if (err != CRYS_OK) {
-            h->failed = 1;
-            return;
-        }
-    }
-
-    /* Flush all remaining full 64-byte blocks. */
-    size_t full = len & ~((size_t)63u);
-    if (full > 0) {
-        if (cc310_hash_feed_ram(hw_ctx, data, full) != CRYS_OK) {
-            h->failed = 1;
-            return;
-        }
-        data += full;
-        len -= full;
-    }
-
-    if (len > 0) {
-        memcpy(h->tail, data, len);
-        h->tail_len = (uint8_t)len;
+    if (h->mode == CRYS_HASH_SHA1_mode) {
+        hash_check(mbedtls_sha1_update(&h->state.sha1, data, len));
+    } else {
+        hash_check(mbedtls_sha256_update(&h->state.sha256, data, len));
     }
 }
 
 static void cc310_hash_final(void *raw_ctx, uint8_t *digest, size_t digest_len) {
-    cc310_hash_ctx_t *h = (cc310_hash_ctx_t *)raw_ctx;
-    if (h->magic != CC310_HASH_MAGIC) {
-        sw_psa_hash_final((psa_hash_operation_t *)raw_ctx, digest, digest_len);
-        return;
-    }
-
-    CRYS_HASH_Result_t res;
-    CRYSError_t err = (CRYSError_t)1u;
-
-    if (h->slot == CC310_HASH_SLOT_NONE) {
-        /* Entire message (0..64 bytes) is in h->tail. */
-        if (cc310_ready && !cc310_busy && !h->failed) {
-            cc310_busy = true;
-            err = CRYS_HASH_Init(&cc310_work.hash, (CRYS_HASH_OperationMode_t)h->mode);
-            if (err == CRYS_OK && h->tail_len > 0) {
-                err = CRYS_HASH_Update(&cc310_work.hash, h->tail, h->tail_len);
-            }
-            if (err == CRYS_OK) {
-                err = CRYS_HASH_Finish(&cc310_work.hash, res);
-            }
-            memzero(&cc310_work.hash, sizeof(cc310_work.hash));
-            cc310_busy = false;
-        }
+    cc310_hash_ctx_t *h = raw_ctx;
+    if (h->used != HASH_STREAMING && cc310_ready && !cc310_busy) {
+        CRYS_HASH_Result_t result;
+        cc310_busy = true;
+        CRYSError_t err = CRYS_HASH_Init(&cc310_work.hash, h->mode);
+        if (err == CRYS_OK && h->used) err = CRYS_HASH_Update(&cc310_work.hash, h->state.bytes, h->used);
+        if (err == CRYS_OK) err = CRYS_HASH_Finish(&cc310_work.hash, result);
+        memzero(&cc310_work.hash, sizeof(cc310_work.hash));
+        cc310_busy = false;
+        if (err == CRYS_OK) memcpy(digest, result, digest_len);
+        memzero(result, sizeof(result));
         if (err == CRYS_OK) {
-            memcpy(digest, res, digest_len);
-            memzero(res, sizeof(res));
             memzero(h, sizeof(*h));
             return;
         }
-        /* Seamless fallback using buffered tail bytes. */
-        cc310_hash_migrate_to_psa(raw_ctx, h, NULL, 0);
-        sw_psa_hash_final((psa_hash_operation_t *)raw_ctx, digest, digest_len);
-        return;
     }
-
-    /* Multi-block streaming context using hash_pool[h->slot]. */
-    uint8_t slot = h->slot;
-    if (!h->failed && !cc310_busy) {
-        cc310_busy = true;
-        err = CRYS_OK;
-        if (h->tail_len > 0) {
-            err = CRYS_HASH_Update(&hash_pool[slot], h->tail, h->tail_len);
-        }
-        if (err == CRYS_OK) {
-            err = CRYS_HASH_Finish(&hash_pool[slot], res);
-        }
-        cc310_busy = false;
-    }
-    cc310_hash_free_slot(slot);
-
-    if (err == CRYS_OK) {
-        memcpy(digest, res, digest_len);
+    if (h->used != HASH_STREAMING) hash_start_stream(h);
+    if (h->mode == CRYS_HASH_SHA1_mode) {
+        hash_check(mbedtls_sha1_finish(&h->state.sha1, digest));
     } else {
-        memset(digest, 0, digest_len);
+        hash_check(mbedtls_sha256_finish(&h->state.sha256, digest));
     }
-    memzero(res, sizeof(res));
     memzero(h, sizeof(*h));
 }
 
@@ -1797,3 +1732,4 @@ void sha256_update(sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
 void sha256_final(sha256_ctx_t *ctx, uint8_t digest[SHA256_DIGEST_LENGTH]) {
     cc310_hash_final(ctx, digest, SHA256_DIGEST_LENGTH);
 }
+#endif // ENABLE_CC310

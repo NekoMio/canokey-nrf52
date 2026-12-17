@@ -6,7 +6,7 @@
 #endif
 #include <device.h>
 #include <mbedtls/platform.h>
-#include <nrf_rng.h>
+#include <nrf_entropy.h>
 #include <psa/crypto.h>
 #include <rand.h>
 #ifdef CANOKEY_DAILY_TOUCHLESS
@@ -131,23 +131,13 @@ void timer_timeout_handler(nrf_timer_event_t event_type, void *p_context) {
 // Only main-loop crypto consumes the RNG. Prefer CC310's NIST CTR-DRBG
 // (seeded from CC310's TRNG) when enabled; keep NRF_RNG with hardware bias
 // correction as fallback when CC310 is disabled, uninitialized, or in IRQ.
-static void nrf_rng_random_buffer(uint8_t *buf, size_t len) {
-    nrf_rng_event_clear(NRF_RNG_EVENT_VALRDY);
-    nrf_rng_task_trigger(NRF_RNG_TASK_START);
-    while (len--) {
-        while (!nrf_rng_event_get(NRF_RNG_EVENT_VALRDY)) {}
-        *buf++ = nrf_rng_random_value_get();
-        nrf_rng_event_clear(NRF_RNG_EVENT_VALRDY);
-    }
-    nrf_rng_task_trigger(NRF_RNG_TASK_STOP);
-}
-
 void random_buffer(uint8_t *buf, size_t len) {
     if (len == 0) return;
 #ifdef ENABLE_CC310
     if (__get_IPSR() == 0 && cc310_random_bytes(buf, len)) return;
 #endif
-    nrf_rng_random_buffer(buf, len);
+    // The void Core API cannot report failure. Never return partial randomness.
+    if (!nrf_entropy_read(buf, len)) NVIC_SystemReset();
 }
 
 uint32_t random32(void) {
@@ -158,8 +148,10 @@ uint32_t random32(void) {
 
 int mbedtls_platform_get_entropy(psa_driver_get_entropy_flags_t flags, size_t *estimate_bits,
                                  unsigned char *output, size_t output_size) {
+    *estimate_bits = 0;
     if (flags) return PSA_ERROR_NOT_SUPPORTED;
-    random_buffer(output, output_size);
+    // A DRBG is suitable for random_buffer, but not a fresh entropy source.
+    if (!nrf_entropy_read(output, output_size)) return PSA_ERROR_INSUFFICIENT_ENTROPY;
     *estimate_bits = output_size * 8;
     return 0;
 }

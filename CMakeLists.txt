@@ -52,9 +52,7 @@ include(${BASE_DIR}/nrf_sdk/nRF5_SDK.cmake)
 file(GLOB SRCS
     "${BASE_DIR}/src/*.c"
 )
-if(NOT ENABLE_CC310)
-    list(FILTER SRCS EXCLUDE REGEX "/cc310\\.c$")
-endif()
+# cc310.c also supplies checked software ECC hooks when acceleration is off.
 
 set(SOURCES
     ${NRF5_SDK_SOURCES}
@@ -69,6 +67,9 @@ target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/config)
 if(ENABLE_CC310)
     target_compile_definitions(${TARGET} PRIVATE ENABLE_CC310=1 DX_CC_TEE)
+    if(ENABLE_DEBUG_OUTPUT)
+        set_property(SOURCE src/cc310.c APPEND PROPERTY COMPILE_DEFINITIONS DEBUG_OUTPUT)
+    endif()
 endif()
 
 # nrf sdk binary libraries
@@ -79,8 +80,26 @@ set(ENABLE_NFC 0)
 set(ENABLE_APPLET_NDEF 0)
 add_compile_definitions(LFS_NO_DEBUG LFS_NO_WARN LFS_NO_ERROR LFS_NO_ASSERT)
 include(cmake/Presence.cmake)
+# Upstream DEBUG_OUTPUT prints private keys. Only enable port diagnostics.
+set(ENABLE_DEBUG_OUTPUT OFF)
 add_subdirectory(canokey-core)
+unset(ENABLE_DEBUG_OUTPUT)
 apply_presence_policy()
+include(cmake/CheckedEcc.cmake)
+apply_checked_ecc()
+if(ENABLE_CC310)
+    # These three applets consume only the shared X coordinate. Do not replace
+    # canokey-crypto's public ecdh(), which also returns Y. Match the actual
+    # sources after the optional presence overlay has replaced PIV/OpenPGP.
+    get_target_property(ecdh_callers canokey-core SOURCES)
+    list(FILTER ecdh_callers INCLUDE REGEX "/(ctap/secret|openpgp|piv)\\.c$")
+    list(LENGTH ecdh_callers caller_count)
+    if(NOT caller_count EQUAL 3)
+        message(FATAL_ERROR "Review the X-only ECDH call sites for this Core revision")
+    endif()
+    set_property(SOURCE ${ecdh_callers} TARGET_DIRECTORY canokey-core APPEND PROPERTY
+        COMPILE_DEFINITIONS ecdh=cc310_ecdh_x)
+endif()
 target_compile_definitions(canokey-core PUBLIC DEVICE_CONFIG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/config/usb_config.h")
 target_link_libraries(${TARGET} PRIVATE
     -Wl,--whole-archive
