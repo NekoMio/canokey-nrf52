@@ -60,7 +60,7 @@ int main(void) {
     }
     init_apdu_buffer();
     device_init();
-    if (applets_install() != 0 || device_config_mark_initialized() != 0) {
+    if (storage_start_applets() != 0) {
         ERR_MSG("Applet installation failed\n");
         for (;;) {}
     }

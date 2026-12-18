@@ -19,6 +19,8 @@ This **is not an in-place credential migration** from Core `7e4fcb2f`. Even if L
 
 Only an entirely erased LittleFS region is automatically formatted. A nonblank mount failure, missing/invalid configuration, or interrupted first installation stops startup **before USB enumeration**. The application UF2 does not erase this region. Do not erase an existing key to resolve an enumeration failure. If testing with a disposable board, use a debugger to check the partition and bootloader layout first. Erasing storage destroys credentials.
 
+For a healthy, provisioned `25667a9` volume, the partition and on-disk format are unchanged. The new `block_cycles = 500` setting changes when LittleFS relocates metadata, not the block size. Existing volumes stay read-only during applet startup: an applet trying to recreate missing state blocks startup rather than silently replacing credentials. This is not a full integrity scan. An old volume requiring an applet migration or repair may also be refused. Do not erase, re-provision or force a factory reset to fix this. Keep alternative account access and verify the bootloader will not stage the update in LittleFS (including any second DFU bank).
+
 ## Hardware and bootloader
 
 Use a 1 MiB flash / 256 KiB RAM nRF52840. Set `-DCANOKEY_BOARD=...` to match the pinout in `config/board_selection.h`:
@@ -88,7 +90,7 @@ GEN_CERT=1 ./device-config-init.sh 'exact PC/SC reader name'
 
 The script uses the factory Admin PIN `123456`, writes a **write-once** serial (Unix timestamp by default, or set `CANOKEY_SERIAL` to eight nonzero-as-a-group hex digits), and installs a P-256 attestation key and certificate via chained short APDUs. If interrupted, do not blindly retry. For disposable demos only, `./device-config-init.sh --demo 'exact PC/SC reader name'` uses a **publicly known private key** instead. Never rely on it for attestation.
 
-**Provision before registering any credentials.** Without the attestation key and certificate, Core treats CTAP state as incomplete and can regenerate credential secrets on startup. Replug the device, verify the serial, change the default PINs and test with a disposable WebAuthn registration. Replug again and verify that the same credential still works.
+**Provision before registering any credentials.** The nRF52 build accepts a completely absent attestation pair on an otherwise intact new installation so a reboot before provisioning does not rotate credential secrets. A partially written pair can prevent startup. Replug the device, verify the serial, change the default PINs and test with a disposable WebAuthn registration. Replug again and verify that the same credential still works.
 
 ## Verification
 
@@ -100,7 +102,9 @@ cmake --build build/storage -j4
 ctest --test-dir build/storage --output-on-failure
 ```
 
-This checks blank initialization, refusal of unknown/legacy storage and bad configuration CRC, provisioning, serial write protection and persistence of the CTAP key-handle key across remount. It does **not** simulate Nordic USB, timing or hardware entropy.
+This checks blank initialization, refusal of unknown/legacy storage and bad configuration CRC, provisioning, serial write protection and persistence of the CTAP key-handle key across remount. It also checks that missing files and injected I/O failures cannot trigger persistent applet reinitialization. It does **not** simulate Nordic USB, timing or hardware entropy.
+
+For an optional 100,000-update wear test, run `CANOKEY_TEST_WEAR=1 ctest --test-dir build/storage -R '^storage$' -V`. To check an older provisioned **test-only** 256 KiB simulator image, run `build/storage/storage path/to/simulator.img`; the harness requires byte-for-byte unchanged startup, then runs destructive checks on a RAM copy only. Never use production credential dumps.
 
 With the Nordic SDK headers installed, CTest also runs `cc310`: simulated hardware failures for SHA/HMAC and in-place AES, abandoned hash contexts, SM2 allocation accounting and the two ECDH output conventions. This test links the real software crypto backend, not the ARM hardware library.
 

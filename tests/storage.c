@@ -9,9 +9,17 @@
 #include <nrfx_nvmc.h>
 #include <platform-config.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 alignas(4096) uint8_t _lfs_begin[256 * 1024];
 static unsigned mutations;
+static unsigned erases[64];
+static const char *read_fault;
+int __real_get_file_size(const char *path);
+int __wrap_get_file_size(const char *path) {
+    if (read_fault && !strcmp(path, read_fault)) return LFS_ERR_IO;
+    return __real_get_file_size(path);
+}
 
 void nrf_nvmc_write_words(uintptr_t address, const uint32_t *data, uint32_t words) {
     assert(address % 4 == 0 && address >= (uintptr_t)_lfs_begin);
@@ -23,6 +31,7 @@ void nrf_nvmc_write_words(uintptr_t address, const uint32_t *data, uint32_t word
 int nrfx_nvmc_page_erase(uintptr_t address) {
     assert(address % 4096 == 0 && address >= (uintptr_t)_lfs_begin);
     assert(address + 4096 <= (uintptr_t)_lfs_begin + sizeof(_lfs_begin));
+    ++erases[(address - (uintptr_t)_lfs_begin) / 4096];
     memset((void *)address, 0xff, 4096);
     ++mutations;
     return NRFX_SUCCESS;
@@ -31,8 +40,7 @@ int nrfx_nvmc_page_erase(uintptr_t address) {
 static void install(void) {
     init_apdu_buffer();
     device_init();
-    assert(applets_install() == 0);
-    assert(device_config_mark_initialized() == 0);
+    assert(storage_start_applets() == 0);
 }
 
 static void expect_refusal(void) {
@@ -83,7 +91,84 @@ static void test_flash_usage(void) {
     simulated_usage = -2;
 }
 
-int main(void) {
+static uint8_t snapshot[sizeof(_lfs_begin)];
+
+static void expect_applet_refusal(void) {
+    mutations = 0;
+    assert(littlefs_init() == 0);
+    init_apdu_buffer();
+    device_init();
+    assert(storage_start_applets() < 0);
+    // Failed block I/O may leave a dirty LittleFS program cache. As on the
+    // board, do not use the failed instance again before remounting.
+    assert(mutations == 0);
+    read_fault = NULL;
+    memcpy(_lfs_begin, snapshot, sizeof(snapshot));
+    assert(littlefs_init() == 0);
+    install();
+}
+
+static void test_damaged_applets(void) {
+    memcpy(snapshot, _lfs_begin, sizeof(snapshot));
+    const char *files[] = {"pgp-data", "piv-pin", "oath", "ctap_dc", "admin-pin", "pass"};
+    for (size_t i = 0; i < sizeof(files)/sizeof(files[0]); ++i) {
+        read_fault = files[i];
+        expect_applet_refusal();
+        assert(remove_file(files[i]) == 0);
+        expect_applet_refusal();
+    }
+    assert(remove_attr("ctap_cert", 4) == 0); // Missing credential secret
+    expect_applet_refusal();
+    assert(remove_attr("ctap_cert", 0) == 0); // Certificate without attestation key
+    expect_applet_refusal();
+}
+
+// Exercise more than one metadata relocation interval on a RAM-only image.
+extern int increase_counter(uint32_t *counter);
+static void test_counter_wear(void) {
+    uint32_t counter, start;
+    uint8_t before[32], after[32];
+    assert(read_attr("ctap_cert", 4, before, sizeof(before)) == sizeof(before));
+    assert(read_attr("ctap_cert", 1, &start, sizeof(start)) == sizeof(start));
+    memset(erases, 0, sizeof(erases));
+    for (unsigned i = 1; i <= 100000; ++i) {
+        assert(increase_counter(&counter) == 0 && counter == start + i);
+        if (i % 10000 == 0) {
+            assert(littlefs_init() == 0);
+            install();
+        }
+    }
+    assert(read_attr("ctap_cert", 1, &counter, sizeof(counter)) == sizeof(counter));
+    assert(counter == start + 100000);
+    assert(read_attr("ctap_cert", 4, after, sizeof(after)) == sizeof(after));
+    assert(!memcmp(before, after, sizeof(after)));
+    unsigned pages = 0, peak = 0, total = 0;
+    for (unsigned i = 0; i < 64; ++i) {
+        pages += erases[i] != 0;
+        total += erases[i];
+        if (erases[i] > peak) peak = erases[i];
+    }
+    fprintf(stderr, "100k counter updates: %u erases, %u pages, peak %u\n", total, pages, peak);
+    assert(pages > 2);
+}
+
+int main(int argc, char **argv) {
+    // Optional compatibility check against a provisioned simulator image from
+    // the preceding release. Never write to the source image.
+    if (argc == 2) {
+        FILE *in = fopen(argv[1], "rb");
+        assert(in && fread(_lfs_begin, 1, sizeof(_lfs_begin), in) == sizeof(_lfs_begin));
+        assert(fgetc(in) == EOF);
+        fclose(in);
+        memcpy(snapshot, _lfs_begin, sizeof(snapshot));
+        assert(littlefs_init() == 0);
+        install();
+        assert(mutations == 0 && !memcmp(snapshot, _lfs_begin, sizeof(snapshot)));
+        assert(get_file_size("ctap_cert") > 0);
+        test_damaged_applets();
+        test_counter_wear();
+        return 0;
+    }
     memset(_lfs_begin, 0xff, sizeof(_lfs_begin));
     _lfs_begin[sizeof(_lfs_begin) - 1] = 0;
     expect_refusal(); // Unknown data, even outside the superblocks.
@@ -99,14 +184,13 @@ int main(void) {
     test_flash_usage();
     const uint8_t serial[4] = {1, 2, 3, 4};
     uint8_t key[32], restored[32];
-    // Core e8a919b3 requires both attestation objects. Before provisioning,
-    // ctap_install(0) regenerates KH_KEY_ATTR (0x04) on every boot.
+    // An empty attestation pair is normal before first provisioning.
     assert(get_file_size("ctap_cert") == 0);
     assert(read_attr("ctap_cert", 4, key, sizeof(key)) == sizeof(key));
     assert(littlefs_init() == 0);
     install();
     assert(read_attr("ctap_cert", 4, restored, sizeof(restored)) == sizeof(restored));
-    assert(memcmp(key, restored, sizeof(key)) != 0);
+    assert(!memcmp(key, restored, sizeof(key)));
 
     provision();
     assert(get_file_size("ctap_cert") == 635);
@@ -117,6 +201,8 @@ int main(void) {
     assert(admin_platform_serial_write_once(serial) < 0);
     assert(read_attr("ctap_cert", 4, restored, sizeof(restored)) == sizeof(restored));
     assert(!memcmp(key, restored, sizeof(key)));
+    test_damaged_applets();
+    if (getenv("CANOKEY_TEST_WEAR")) test_counter_wear();
 
 #ifdef CANOKEY_DAILY_TOUCHLESS
     void test_presence(void);

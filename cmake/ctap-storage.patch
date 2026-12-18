@@ -1,0 +1,22 @@
+--- a/ctap.c
++++ b/ctap.c
+@@ -120,12 +120,16 @@
+   CTAP_dc_general_attr attr;
+   const int cert_size = get_file_size(CTAP_CERT_FILE);
++  const int key_size = read_attr(CTAP_CERT_FILE, KEY_ATTR, buf, PRI_KEY_SIZE);
++  // The board initializes CTAP before USB provisioning. A blank attestation
++  // pair must not cause the device to rotate the credential secret on reboot.
++  const bool pending_provision = cert_size == 0 && key_size == LFS_ERR_NOATTR;
+   const int pin_attr_len = read_attr(CTAP_CERT_FILE, PIN_ATTR, buf, sizeof(buf));
+   if (pin_attr_len != 0 && pin_attr_len != PIN_HASH_SIZE_P1) return false;
+ 
+-  return get_file_size(DC_FILE) >= 0 && get_file_size(DC_META_FILE) >= 0 && cert_size > 0 &&
+-         cert_size <= MAX_CERT_SIZE && get_file_size(LB_FILE) >= 0 &&
++  return get_file_size(DC_FILE) >= 0 && get_file_size(DC_META_FILE) >= 0 &&
++         (pending_provision || (cert_size > 0 && cert_size <= MAX_CERT_SIZE && key_size == PRI_KEY_SIZE)) &&
++         get_file_size(LB_FILE) >= 0 &&
+          read_attr(DC_FILE, DC_GENERAL_ATTR, &attr, sizeof(attr)) == sizeof(attr) &&
+-         read_attr(CTAP_CERT_FILE, KEY_ATTR, buf, PRI_KEY_SIZE) == PRI_KEY_SIZE &&
+          read_attr(CTAP_CERT_FILE, SIGN_CTR_ATTR, buf, 4) == 4 &&
+          (pin_attr_len == 0 || read_attr(CTAP_CERT_FILE, PIN_CTR_ATTR, &pin_ctr, sizeof(pin_ctr)) == sizeof(pin_ctr)) &&
+          read_attr(CTAP_CERT_FILE, KH_KEY_ATTR, buf, KH_KEY_SIZE) == KH_KEY_SIZE &&

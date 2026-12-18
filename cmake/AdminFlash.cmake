@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapt only the legacy two-byte reply, not the filesystem API. Run after
-# apply_presence_policy() so both builds retain their reset policy.
+# apply_applet_policies() so both builds retain their reset policy.
 function(apply_admin_flash)
     get_target_property(sources canokey-core SOURCES)
     set(admin "${sources}")

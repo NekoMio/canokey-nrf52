@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <nrf_nvmc.h>
 #include <nrfx_nvmc.h>
+#include <applets.h>
 #include <device-config.h>
 #include <fs.h>
 #include <lfs_init.h>
@@ -12,6 +13,14 @@ extern uint8_t _lfs_begin[], _lfs_end[];
 #define CONFIG_PATH "platform.cfg"
 
 static struct lfs_config config;
+// Existing volumes stay read-only until every applet accepts its state.
+// Never infer permission to initialize from a missing applet file.
+static enum { STORAGE_LOCKED, STORAGE_FRESH, STORAGE_CHECKING, STORAGE_READY } storage_state;
+
+static bool writable(void) {
+    if (storage_state == STORAGE_CHECKING) storage_state = STORAGE_LOCKED;
+    return storage_state == STORAGE_FRESH || storage_state == STORAGE_READY;
+}
 static alignas(4) uint8_t read_buffer[LFS_CACHE_SIZE];
 static alignas(4) uint8_t prog_buffer[LFS_CACHE_SIZE];
 static alignas(4) uint8_t lookahead_buffer[16];
@@ -28,14 +37,14 @@ static int block_read(const struct lfs_config *c, lfs_block_t block, lfs_off_t o
 }
 
 static int block_prog(const struct lfs_config *c, lfs_block_t block, lfs_off_t off, const void *buf, lfs_size_t len) {
-    if (!valid_range(c, block, off, len) || ((off | len) & 3u)) return LFS_ERR_IO;
+    if (!writable() || !valid_range(c, block, off, len) || ((off | len) & 3u)) return LFS_ERR_IO;
     uint8_t *addr = _lfs_begin + block * c->block_size + off;
     nrf_nvmc_write_words((uintptr_t)addr, buf, len / 4);
     return memcmp(addr, buf, len) == 0 ? 0 : LFS_ERR_CORRUPT;
 }
 
 static int block_erase(const struct lfs_config *c, lfs_block_t block) {
-    if (block >= c->block_count) return LFS_ERR_IO;
+    if (!writable() || block >= c->block_count) return LFS_ERR_IO;
     uintptr_t addr = (uintptr_t)_lfs_begin + block * c->block_size;
     return nrfx_nvmc_page_erase(addr) == NRFX_SUCCESS ? 0 : LFS_ERR_IO;
 }
@@ -64,12 +73,13 @@ int platform_config_page_write(const void *page, size_t len) {
 }
 
 int littlefs_init(void) {
+    storage_state = STORAGE_LOCKED;
     uint32_t page_size = nrfx_nvmc_flash_page_size_get();
     uint32_t length = (uintptr_t)_lfs_end - (uintptr_t)_lfs_begin;
     config = (struct lfs_config){
         .read = block_read, .prog = block_prog, .erase = block_erase, .sync = block_sync,
         .read_size = 1, .prog_size = 4, .block_size = page_size, .block_count = length / page_size,
-        .block_cycles = 100000, .cache_size = LFS_CACHE_SIZE, .lookahead_size = sizeof(lookahead_buffer),
+        .block_cycles = 500, .cache_size = LFS_CACHE_SIZE, .lookahead_size = sizeof(lookahead_buffer),
         .read_buffer = read_buffer, .prog_buffer = prog_buffer, .lookahead_buffer = lookahead_buffer,
     };
 
@@ -79,11 +89,29 @@ int littlefs_init(void) {
         for (uint32_t i = 0; i < length; ++i) {
             if (_lfs_begin[i] != 0xff) return -1;
         }
-        if (fs_format(&config) < 0 || fs_mount(&config) < 0) return -1;
+        storage_state = STORAGE_FRESH;
+        if (fs_format(&config) < 0 || fs_mount(&config) < 0) {
+            storage_state = STORAGE_LOCKED;
+            return -1;
+        }
         memset(config_page, 0xff, sizeof(config_page));
         return 0;
     }
     if (get_file_size(CONFIG_PATH) != sizeof(config_page) ||
         read_file(CONFIG_PATH, config_page, 0, sizeof(config_page)) != sizeof(config_page)) return -1;
-    return device_config_is_initialized() ? 0 : -1;
+    if (!device_config_is_initialized()) return -1;
+    storage_state = STORAGE_CHECKING;
+    return 0;
+}
+
+int storage_start_applets(void) {
+    if (storage_state != STORAGE_CHECKING && storage_state != STORAGE_FRESH) return -1;
+    // Latch attempted writes even if an applet ignored the I/O error.
+    if (applets_install() != 0 || storage_state == STORAGE_LOCKED ||
+        (storage_state == STORAGE_FRESH && device_config_mark_initialized() != 0)) {
+        storage_state = STORAGE_LOCKED;
+        return -1;
+    }
+    storage_state = STORAGE_READY;
+    return 0;
 }
