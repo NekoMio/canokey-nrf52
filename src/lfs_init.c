@@ -87,11 +87,3 @@ int littlefs_init(void) {
         read_file(CONFIG_PATH, config_page, 0, sizeof(config_page)) != sizeof(config_page)) return -1;
     return device_config_is_initialized() ? 0 : -1;
 }
-
-// Core's Admin READ_FLASH_USAGE packs total KiB into one byte. This port's
-// LittleFS partition is 256 KiB, which would otherwise wrap to 0.
-int __real_get_fs_size(void);
-int __wrap_get_fs_size(void) {
-    int kib = __real_get_fs_size();
-    return kib > 255 ? 255 : kib;
-}

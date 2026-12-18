@@ -63,19 +63,7 @@ void board_init(void) {
     while (!nrf_drv_clock_hfclk_is_running()) {}
     nrf_rng_error_correction_enable();
 
-#ifdef ENABLE_CC310
-    // CRYS_RndInit samples the CryptoCell TRNG; do it before SysTick and
-    // application timers start interrupting the sampling loop.
-    cc310_init();
-#endif
-
-    // LED & buttons
-    bsp_board_init(BSP_INIT_LEDS | BSP_INIT_BUTTONS);
-
-    // 1ms tick timer
-    SysTick_Config(SystemCoreClock / 1000);
-
-// UART
+    // CC310 can log during initialization, before SysTick and timers start.
 #if defined(TX_PIN_NUMBER)
     nrfx_uarte_config_t uart_cfg =
         {
@@ -90,8 +78,16 @@ void board_init(void) {
             .parity = NRF_UARTE_PARITY_EXCLUDED,
         };
 
-    nrfx_uarte_init(&m_uart_id, &uart_cfg, NULL);
+    APP_ERROR_CHECK(nrfx_uarte_init(&m_uart_id, &uart_cfg, NULL));
 #endif
+
+#ifdef ENABLE_CC310
+    // Keep periodic interrupts out of the TRNG sampling loop.
+    cc310_init();
+#endif
+
+    bsp_board_init(BSP_INIT_LEDS | BSP_INIT_BUTTONS);
+    SysTick_Config(SystemCoreClock / 1000);
 
     // Timer
     nrfx_timer_config_t timer_cfg = NRFX_TIMER_DEFAULT_CONFIG;

@@ -61,6 +61,28 @@ static void provision(void) {
     }
 }
 
+static int simulated_usage = -2;
+int __real_get_fs_usage(void);
+int __wrap_get_fs_usage(void) {
+    return simulated_usage == -2 ? __real_get_fs_usage() : simulated_usage;
+}
+
+static void test_flash_usage(void) {
+    uint8_t reply[2];
+    CAPDU in = {.ins = ADMIN_INS_FLASH_USAGE, .le = sizeof(reply)};
+    RAPDU out = {.data = reply};
+    assert(get_fs_size() == 256);
+    for (simulated_usage = 0; simulated_usage <= 256; ++simulated_usage) {
+        admin_process_apdu(&in, &out);
+        assert(out.sw == SW_NO_ERROR && out.len == 2);
+        assert(reply[0] == (simulated_usage > 255 ? 255 : simulated_usage) && reply[1] == 255);
+    }
+    simulated_usage = -1;
+    admin_process_apdu(&in, &out);
+    assert(out.sw == SW_UNABLE_TO_PROCESS && out.len == 0);
+    simulated_usage = -2;
+}
+
 int main(void) {
     memset(_lfs_begin, 0xff, sizeof(_lfs_begin));
     _lfs_begin[sizeof(_lfs_begin) - 1] = 0;
@@ -74,6 +96,7 @@ int main(void) {
     memset(_lfs_begin, 0xff, sizeof(_lfs_begin));
     assert(littlefs_init() == 0);
     install();
+    test_flash_usage();
     const uint8_t serial[4] = {1, 2, 3, 4};
     uint8_t key[32], restored[32];
     // Core e8a919b3 requires both attestation objects. Before provisioning,

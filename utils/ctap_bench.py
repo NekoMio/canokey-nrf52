@@ -3,20 +3,71 @@
 """Measure CTAP2/HID round-trip times without a browser or WebAuthn UI."""
 
 import argparse
+from getpass import getpass
 import os
 import statistics
 import time
 
 from fido2.ctap2 import Ctap2
+from fido2.ctap2.pin import ClientPin
 from fido2.hid import CTAPHID, CtapHidDevice
 
 
-def bench(name, fn, iterations):
+def select_device(devices, serial):
+    matches = [d for d in devices if serial is None or d.serial_number == serial]
+    if not matches:
+        raise SystemExit("No matching CTAP HID device (check --serial and hidraw permissions)")
+    if len(matches) != 1:
+        raise SystemExit("Multiple matching devices; specify a unique --serial or unplug the others")
+    return matches[0]
+
+
+def ping(dev, payload):
+    if dev.ping(payload) != payload:
+        raise SystemExit(f"CTAPHID ping({len(payload)}) response mismatch")
+
+
+def ping_payload(size):
+    if not 1 <= size <= 7609:
+        raise SystemExit("Ping size must be 1..7609 bytes for 64-byte CTAPHID reports")
+    return bytes(i & 0xFF for i in range(size))
+
+
+def authorization(ctap, rk, rp_id, digest):
+    opts = ctap.info.options
+    required = opts.get("alwaysUv") or rk or not opts.get("makeCredUvNotRqd")
+    if not required or not (opts.get("clientPin") or opts.get("uv")):
+        if opts.get("alwaysUv"):
+            raise SystemExit("alwaysUv requires a configured PIN or built-in verification")
+        return lambda permission: {}
+
+    client = ClientPin(ctap)
+    use_uv = opts.get("uv") and ClientPin.is_token_supported(ctap.info)
+    if not use_uv and not opts.get("clientPin"):
+        raise SystemExit("Device does not support UV tokens; configure a PIN first")
+    pin = None if use_uv else getpass("Authenticator PIN: ")
+    if pin == "":
+        raise SystemExit("PIN required")
+
+    def prepare(permission):
+        # Core clears MC/GA permissions after each successful operation.
+        if use_uv:
+            token = client.get_uv_token(permission, rp_id)
+        else:
+            token = client.get_pin_token(pin, permission, rp_id)
+        return dict(pin_uv_protocol=client.protocol.VERSION,
+                    pin_uv_param=client.protocol.authenticate(token, digest))
+
+    return prepare
+
+
+def bench(name, fn, iterations, prepare=None):
     samples = []
     result = None
     for _ in range(iterations):
+        kwargs = prepare() if prepare else {}
         start = time.perf_counter()
-        result = fn()
+        result = fn(**kwargs)
         samples.append((time.perf_counter() - start) * 1000.0)
     ordered = sorted(samples)
     print(
@@ -44,10 +95,6 @@ def main():
     args = parser.parse_args()
 
     devices = list(CtapHidDevice.list_devices())
-    if args.serial:
-        devices = [d for d in devices if d.serial_number == args.serial]
-    if not devices:
-        raise SystemExit("No CTAP HID device found (on WSL check /dev/hidraw* and permissions)")
 
     for dev in devices:
         print(
@@ -55,7 +102,7 @@ def main():
             f"hid_version={dev.version} device_version={dev.device_version}"
         )
 
-    dev = devices[0]
+    dev = select_device(devices, args.serial)
 
     if args.trace_size is not None:
         conn = dev._connection
@@ -75,9 +122,9 @@ def main():
 
         conn.write_packet = timed_write
         conn.read_packet = timed_read
-        payload = bytes((i & 0xFF) for i in range(args.trace_size)) or b"\x01"
+        payload = ping_payload(args.trace_size)
         start = time.perf_counter()
-        dev.ping(payload)
+        ping(dev, payload)
         print(f"  TOTAL ping({args.trace_size}): {(time.perf_counter() - start) * 1000:.2f} ms")
         return
 
@@ -86,10 +133,10 @@ def main():
     # Raw CTAPHID ping isolates the HID transport from all CTAP2 crypto/Flash work.
     ping_sizes = [int(x) for x in args.ping_sizes.split(",") if x.strip()]
     for size in ping_sizes:
-        payload = bytes((i & 0xFF) for i in range(size)) or b"\x01"
+        payload = ping_payload(size)
         bench(
             f"ping({size})",
-            lambda p=payload: dev.ping(p),
+            lambda p=payload: ping(dev, p),
             max(10, iterations * 2) if size <= 58 else iterations,
         )
 
@@ -106,29 +153,35 @@ def main():
     user = {"id": b"cano-ki-bench-user", "name": "bench", "displayName": "bench"}
     key_params = [{"type": "public-key", "alg": -7}]  # ES256
 
-    def make_credential():
+    prepare = authorization(ctap, args.rk, rp["id"], client_data_hash)
+
+    def make_credential(**auth):
         return ctap.make_credential(
             client_data_hash,
             rp,
             user,
             key_params,
             options={"rk": args.rk},
+            **auth,
         )
 
-    attestation = bench("makeCredential", make_credential, iterations)
+    attestation = bench("makeCredential", make_credential, iterations,
+                        lambda: prepare(ClientPin.PERMISSION.MAKE_CREDENTIAL))
     credential_id = attestation.auth_data.credential_data.credential_id
     print(f"credential_id: {credential_id.hex()[:32]}... ({len(credential_id)} bytes)")
 
     allow_list = [{"type": "public-key", "id": credential_id}]
 
-    def get_assertion():
+    def get_assertion(**auth):
         return ctap.get_assertion(
             rp["id"],
             client_data_hash,
             allow_list=allow_list,
+            **auth,
         )
 
-    bench("getAssertion", get_assertion, iterations)
+    bench("getAssertion", get_assertion, iterations,
+          lambda: prepare(ClientPin.PERMISSION.GET_ASSERTION))
 
 
 if __name__ == "__main__":
