@@ -1344,60 +1344,6 @@ cleanup:
     return ret;
 }
 
-static bool cc310_rsa_pub_verify(const mbedtls_mpi *M, const uint8_t *pub_exp_be, uint16_t pub_exp_len,
-                                 const mbedtls_mpi *N, size_t n_len, const mbedtls_mpi *C, bool *verified) {
-    *verified = false;
-    if (!cc310_ready || cc310_busy || n_len < 64 || n_len > 256 || (n_len % 32) != 0) return false;
-
-    uint8_t mod_ram[256];
-    uint8_t exp_ram[E_LENGTH];
-    uint8_t in_ram[256];
-    uint8_t out_ram[256];
-    uint8_t ref_ram[256];
-
-    size_t exp_off = strip_leading_zeros(pub_exp_be, pub_exp_len);
-    uint16_t eff_exp_len = (uint16_t)(pub_exp_len - exp_off);
-    memcpy(exp_ram, pub_exp_be + exp_off, eff_exp_len);
-
-    if (mbedtls_mpi_write_binary(N, mod_ram, n_len) != 0 ||
-        mbedtls_mpi_write_binary(M, in_ram, n_len) != 0 ||
-        mbedtls_mpi_write_binary(C, ref_ram, n_len) != 0) {
-        goto cleanup;
-    }
-
-    cc310_busy = true;
-    CRYSError_t err = CRYS_RSA_Build_PubKey(&cc310_work.rsa.pub,
-                                            exp_ram, eff_exp_len,
-                                            mod_ram, (uint16_t)n_len);
-    if (err == CRYS_OK) {
-        err = CRYS_RSA_PRIM_Encrypt(&cc310_work.rsa.pub,
-                                    &cc310_work.rsa.tmp.prime,
-                                    in_ram, (uint16_t)n_len, out_ram);
-    }
-    memzero(&cc310_work.rsa, sizeof(cc310_work.rsa));
-    cc310_busy = false;
-
-    if (err == CRYS_OK) {
-        uint8_t diff = 0;
-        for (size_t i = 0; i < n_len; ++i) diff |= (uint8_t)(out_ram[i] ^ ref_ram[i]);
-        *verified = (diff == 0);
-        memzero(mod_ram, sizeof(mod_ram));
-        memzero(exp_ram, sizeof(exp_ram));
-        memzero(in_ram, sizeof(in_ram));
-        memzero(out_ram, sizeof(out_ram));
-        memzero(ref_ram, sizeof(ref_ram));
-        return true;
-    }
-
-cleanup:
-    memzero(mod_ram, sizeof(mod_ram));
-    memzero(exp_ram, sizeof(exp_ram));
-    memzero(in_ram, sizeof(in_ram));
-    memzero(out_ram, sizeof(out_ram));
-    memzero(ref_ram, sizeof(ref_ram));
-    return false;
-}
-
 int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
     if (key == NULL || input == NULL || output == NULL) return -1;
     if (key->nbits == 0 || key->nbits > RSA_N_BIT_MAX || (key->nbits % 16) != 0) return -1;
@@ -1483,14 +1429,11 @@ int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
 
     /*
      * Mandatory CRT verification (required by rsa.h and protects against
-     * inconsistent CRT imports and Bellcore faults). Use CC310 when N <= 2048
-     * bits, falling back to software MPI for RSA-3072/4096 or HW error.
+     * inconsistent CRT imports and Bellcore faults). Always verify in software
+     * on the CPU so the check remains independent of CC310's PKA engine.
      */
-    bool hw_verified = false;
-    if (cc310_rsa_pub_verify(&M, key->e, E_LENGTH, &N, n_len, &C, &hw_verified)) {
-        if (!hw_verified) goto cleanup;
-    } else if (mbedtls_mpi_exp_mod(&V, &M, &E, &N, NULL) != 0 ||
-               mbedtls_mpi_cmp_mpi(&V, &C) != 0) {
+    if (mbedtls_mpi_exp_mod(&V, &M, &E, &N, NULL) != 0 ||
+        mbedtls_mpi_cmp_mpi(&V, &C) != 0) {
         goto cleanup;
     }
 
