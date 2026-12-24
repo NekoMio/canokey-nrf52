@@ -216,6 +216,11 @@ void board_init(void) {
         while (!NRF_CLOCK->EVENTS_LFCLKSTARTED) {}
     }
 
+    // sdk_config.h selects RC LFCLK, matching the source started above, so
+    // nrfx_clock_enable() cannot switch LFCLK away from RC (some boards have
+    // no 32.768 kHz crystal, and RTC0 tick/WFE wakeups depend on LFCLK).
+    NRF_CLOCK->EVENTS_LFCLKSTARTED = 0UL;
+
     // Clock init
     APP_ERROR_CHECK(nrf_drv_clock_init());
     nrf_drv_clock_hfclk_request(NULL);
