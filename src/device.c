@@ -19,17 +19,24 @@ const uint32_t MIN_TOUCH_TIME = 20;
 
 
 uint32_t device_get_tick(void) {
-    return system_ticks;
+    return (uint32_t)((board_rtc_ticks() * 125ULL) >> 10);
 }
 
 void device_delay(int ms) {
+    if (ms <= 0) return;
     uint32_t start_ms = device_get_tick();
-    // WFE stops the CPU clock on nRF52, which stalls SysTick; a call meant to
-    // sleep 1 ms then stretches to hundreds of milliseconds (each USB HID
-    // continuation packet waits in wait_ep_idle). Spin so SysTick keeps running.
-    while (ms > 0 && device_get_tick() - start_ms < (uint32_t)ms) {
-        __NOP();
+    bool in_thread = (__get_IPSR() == 0);
+    while (device_get_tick() - start_ms < (uint32_t)ms) {
+        if (in_thread) {
+            uint32_t elapsed = device_get_tick() - start_ms;
+            if (elapsed >= (uint32_t)ms) break;
+            board_rtc_arm_wakeup((uint32_t)ms - elapsed);
+            __WFE();
+        } else {
+            __NOP();
+        }
     }
+    if (in_thread) board_rtc_disarm_wakeup();
 }
 
 void led_on() {
@@ -58,8 +65,8 @@ void board_begin_reset_touch(void) {
 
 static void (*volatile tim_callback)(void);
 
-// every 10ms
-void timer_touch_handler(nrf_timer_event_t event_type, void *p_context) {
+// every ~10ms (from RTC0 CC[0] IRQ)
+void board_touch_tick(void) {
   enum {
     TOUCH_STATE_IDLE,
     TOUCH_STATE_DOWN,

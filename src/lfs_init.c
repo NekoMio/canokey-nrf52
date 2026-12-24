@@ -46,7 +46,14 @@ static int block_prog(const struct lfs_config *c, lfs_block_t block, lfs_off_t o
 static int block_erase(const struct lfs_config *c, lfs_block_t block) {
     if (!writable() || block >= c->block_count) return LFS_ERR_IO;
     uintptr_t addr = (uintptr_t)_lfs_begin + block * c->block_size;
+#if defined(NRF_NVMC_PARTIAL_ERASE_PRESENT)
+    // Slice the 85 ms Flash page erase into 4 ms steps so USB and RTC IRQs stay responsive.
+    if (nrfx_nvmc_page_partial_erase_init(addr, 4) != NRFX_SUCCESS) return LFS_ERR_IO;
+    while (!nrfx_nvmc_page_partial_erase_continue()) {}
+    return 0;
+#else
     return nrfx_nvmc_page_erase(addr) == NRFX_SUCCESS ? 0 : LFS_ERR_IO;
+#endif
 }
 
 static int block_sync(const struct lfs_config *c) {

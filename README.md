@@ -17,9 +17,9 @@ This **is not an in-place credential migration** from Core `7e4fcb2f`. Even if L
 | `0xA0000–0xE0000` | LittleFS, including the 512-byte `platform.cfg` |
 | `0xE0000–0x100000` | Reserved for bootloader and settings |
 
-Only an entirely erased LittleFS region is automatically formatted. A nonblank mount failure, missing/invalid configuration, or interrupted first installation stops startup **before USB enumeration**. The application UF2 does not erase this region. Do not erase an existing key to resolve an enumeration failure. If testing with a disposable board, use a debugger to check the partition and bootloader layout first. Erasing storage destroys credentials.
+Only an entirely erased LittleFS region is automatically formatted. A nonblank mount failure, missing/invalid configuration, or interrupted first installation stops startup **before USB enumeration** and repeats a LED 0 error code (**2 flashes** for storage refusal, **3 flashes** for applet startup refusal; runtime faults detach USB and repeat **4 flashes** for HardFault or **5 flashes** for MPU/stack overflow). The application UF2 does not erase this region. Do not erase an existing key to resolve an enumeration failure. If testing with a disposable board, use a debugger to check the partition and bootloader layout first. Erasing storage destroys credentials.
 
-For a healthy, provisioned `25667a9` volume, the partition and on-disk format are unchanged. The new `block_cycles = 500` setting changes when LittleFS relocates metadata, not the block size. Existing volumes stay read-only during applet startup: an applet trying to recreate missing state blocks startup rather than silently replacing credentials. This is not a full integrity scan. An old volume requiring an applet migration or repair may also be refused. Do not erase, re-provision or force a factory reset to fix this. Keep alternative account access and verify the bootloader will not stage the update in LittleFS (including any second DFU bank).
+For a healthy, provisioned `25667a9` volume, the partition and on-disk format are unchanged. The `block_cycles = 500` setting changes when LittleFS relocates metadata, not the block size. Flash page erases use nRF52840 partial erase (4 ms slices) so USB and RTC interrupts stay responsive during compaction. Existing volumes stay read-only during applet startup: an applet trying to recreate missing state blocks startup rather than silently replacing credentials. This is not a full integrity scan. An old volume requiring an applet migration or repair may also be refused. Do not erase, re-provision or force a factory reset to fix this. Keep alternative account access and verify the bootloader will not stage the update in LittleFS (including any second DFU bank).
 
 ## Hardware and bootloader
 
@@ -53,13 +53,15 @@ If the compiler is not on `PATH`, pass `-DCROSS_COMPILE=/path/to/bin/arm-none-ea
 
 Enter DFU mode and copy `build/nrf-dev/canokey_flash.uf2` to the UF2 volume **only after checking board, layout and storage**. Do not disconnect power during first initialization. `canokey.hex` and the ELF `canokey` are also available in that build directory.
 
-## CryptoCell CC310
+## CryptoCell CC310 and platform runtime
 
-Hardware acceleration is enabled by default. Use `-DENABLE_CC310=OFF` for a software-only comparison build. Both builds require GNU `patch` for `cmake/checked-ecc.patch`, applied to build-directory copies only. `-DENABLE_DEBUG_OUTPUT=ON` enables CC310 diagnostics without upstream Core's private-key dumps. Keep diagnostics off for real credentials.
+Hardware acceleration is enabled by default. Use `-DENABLE_CC310=OFF` for a software-only comparison build. Both builds require GNU `patch` for `cmake/checked-ecc.patch`, applied to build-directory copies only. `-DENABLE_DEBUG_OUTPUT=ON` enables UARTE0, `NRF_LOG` and port diagnostics without upstream Core's private-key dumps; Release builds leave UART and `NRF_LOG` disabled to reduce idle power and RAM usage. Keep diagnostics off for real credentials.
+
+`board_init()` enables the nRF52840 Flash instruction cache (`ICACHECNF`) and a 1 KiB MPU no-access stack guard at `__StackLimit`. System ticks and 10 ms touch polling run on `RTC0` (8192 Hz from internal RC LFCLK) so both the main loop and `device_delay()` sleep with `__WFE()` while keeping USB and RTC interrupts active. On-chip DC/DC (`DCDCEN`/`DCDCEN0`) is intentionally left off so boards without external inductors stay safe.
 
 PSA entropy comes directly from the bias-corrected Nordic RNG. A timeout returns an entropy error to PSA; if Core's void random-byte API exhausts both sources, the device resets rather than returning partial data.
 
-SHA-1 and SHA-256 use CC310 only when the full message fits in the caller's context, so a failed hardware operation can be replayed in software. Longer messages switch to software streaming. For AES-128 ECB/CBC, a hardware failure resumes in software at the first uncommitted block. Only CTAP, PIV and OpenPGP use the X-only ECDH shortcut; the public short-Weierstrass `ecdh()` still returns both coordinates.
+SHA-1 and SHA-256 use CC310 only when the full message fits in the caller's context, so a failed hardware operation can be replayed in software. Longer messages switch to software streaming. For AES-128 ECB/CBC, a hardware failure resumes in software at the first uncommitted block; AES-192 and AES-256 use single-schedule software `mbedtls_aes` with ROM tables (`MBEDTLS_AES_ROM_TABLES`). RSA-2048 private operations verify the CRT result in CC310 hardware; RSA-3072/4096 fall back to software verification and use a deterministic base-2 Miller-Rabin pre-check during key generation. Only CTAP, PIV and OpenPGP use the X-only ECDH shortcut; the public short-Weierstrass `ecdh()` still returns both coordinates.
 
 ## E104-BT5040U: optional automatic FIDO confirmation
 

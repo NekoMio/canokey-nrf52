@@ -35,6 +35,7 @@
 #include <lfs_init.h>
 #include <usb_device.h>
 
+#ifdef PORT_DEBUG_OUTPUT
 #include "nrf_log.h"
 #include "nrf_log_ctrl.h"
 #include "nrf_log_default_backends.h"
@@ -48,28 +49,34 @@ static void log_init(void) {
 
     NRF_LOG_DEFAULT_BACKENDS_INIT();
 }
+#endif
 
 /*------------- MAIN -------------*/
 int main(void) {
     board_init();
+#ifdef PORT_DEBUG_OUTPUT
     log_init();
+#endif
 
     if (littlefs_init() < 0) {
         ERR_MSG("Unrecognized or damaged storage; refusing to initialize\n");
-        for (;;) {}
+        board_fatal_blink(2);
     }
     init_apdu_buffer();
     device_init();
     if (storage_start_applets() != 0) {
         ERR_MSG("Applet installation failed\n");
-        for (;;) {}
+        board_fatal_blink(3);
     }
     usb_device_init();
 
-    while(1) {
+    while (1) {
+#ifdef PORT_DEBUG_OUTPUT
         NRF_LOG_FLUSH();
+#endif
         device_loop();
         board_usb_poll();
+        __WFE();
     }
 
     return 0;

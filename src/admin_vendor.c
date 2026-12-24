@@ -9,7 +9,6 @@
 #include <nrf_nvmc.h>
 #include <nrfx.h>
 #include <nrfx_timer.h>
-#include <nrfx_uarte.h>
 
 #include <boards.h>
 
@@ -124,6 +123,8 @@ int admin_vendor_specific(const CAPDU *capdu, RAPDU *rapdu) {
 
 
 void EnableRDP() {
+  // Note: UICR->APPROTECT takes effect after a system reset; on nRF52840 Rev 3
+  // silicon, permanent SWD lock also requires building with ENABLE_APPROTECT.
   if (NRF_UICR->APPROTECT != 0x0)
   {
     nrf_nvmc_write_word((uint32_t)&NRF_UICR->APPROTECT, 0x0);

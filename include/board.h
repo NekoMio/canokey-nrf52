@@ -41,22 +41,24 @@ extern "C" {
 
 #define CFG_BOARD_UART_BAUDRATE 115200
 
-// Initialize clocks, LEDs, button, UART, timers, RNG and power.
+// Initialize clocks, I-Cache, MPU stack guard, LEDs, button, optional UART, RTC/timers, RNG and power.
 void board_init(void);
 void board_usb_poll(void);
+_Noreturn void board_fatal_blink(unsigned flashes);
 
-// Write data to UART
+// Write data to UART (no-op unless PORT_DEBUG_OUTPUT is enabled).
 int board_uart_write(void const *buf, int len);
 
-// Ticks
-extern volatile uint32_t system_ticks;
+// Monotonic 8192 Hz RTC0 ticks (continues running across WFE sleep).
+uint64_t board_rtc_ticks(void);
+void board_rtc_arm_wakeup(uint32_t delay_ms);
+void board_rtc_disarm_wakeup(void);
 
-// Timers
-extern nrfx_timer_t m_timer_touch;
+// Oneshot timeout timer
 extern nrfx_timer_t m_timer_timeout;
 
-// Timer handlers
-void timer_touch_handler(nrf_timer_event_t event_type, void * p_context);
+// Periodic 10 ms touch/LED callback (invoked from RTC0 IRQ) and oneshot timeout handler
+void board_touch_tick(void);
 void timer_timeout_handler(nrf_timer_event_t event_type, void * p_context);
 
 #ifdef __cplusplus

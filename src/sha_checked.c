@@ -3,15 +3,27 @@
 // failed PSA call. Keep the PSA operation layout for Ed25519 cancellation.
 #include <memzero.h>
 #include <sha.h>
+#ifdef NRF52840_XXAA
+#include <nrf.h>
+#else
 #include <stdlib.h>
+#endif
+
+static _Noreturn void hash_fatal(void) {
+#ifdef NRF52840_XXAA
+    NVIC_SystemReset();
+#else
+    abort();
+#endif
+}
 
 static void checked_init(psa_hash_operation_t *op, psa_algorithm_t alg) {
     *op = psa_hash_operation_init();
-    if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(op, alg) != PSA_SUCCESS) abort();
+    if (psa_crypto_init() != PSA_SUCCESS || psa_hash_setup(op, alg) != PSA_SUCCESS) hash_fatal();
 }
 
 static void checked_update(psa_hash_operation_t *op, const uint8_t *data, size_t len) {
-    if (len && psa_hash_update(op, data, len) != PSA_SUCCESS) abort();
+    if (len && psa_hash_update(op, data, len) != PSA_SUCCESS) hash_fatal();
 }
 
 static void checked_final(psa_hash_operation_t *op, uint8_t *digest, size_t size) {
@@ -20,7 +32,7 @@ static void checked_final(psa_hash_operation_t *op, uint8_t *digest, size_t size
     memzero(op, sizeof(*op));
     if (status != PSA_SUCCESS || written != size) {
         memzero(digest, size);
-        abort();
+        hash_fatal();
     }
 }
 

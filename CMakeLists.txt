@@ -40,7 +40,7 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILE_FLAGS} ${WARNING_FLAGS}
 set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} ${COMMON_COMPILE_FLAGS}")
 
 set(CMAKE_C_FLAGS_DEBUG "-g3 -Og")
-set(CMAKE_C_FLAGS_RELEASE "-Os")
+set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
 set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -L${NRF5_SDK_DIR}/modules/nrfx/mdk -T ${LINKER_SCRIPT} -Wl,--gc-sections -Wl,-Map=${TARGET}.map --specs=nano.specs")
 
@@ -77,11 +77,15 @@ endif()
 target_include_directories(${TARGET} PRIVATE ${NRF5_SDK_INCLUDES})
 target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/include)
 target_include_directories(${TARGET} PRIVATE ${BASE_DIR}/config)
-if(ENABLE_CC310)
-    target_compile_definitions(${TARGET} PRIVATE ENABLE_CC310=1 DX_CC_TEE)
-    if(ENABLE_DEBUG_OUTPUT)
+if(ENABLE_DEBUG_OUTPUT)
+    target_compile_definitions(${TARGET} PRIVATE PORT_DEBUG_OUTPUT=1 NRF_LOG_ENABLED=1)
+    set_property(SOURCE src/main.c APPEND PROPERTY COMPILE_DEFINITIONS DEBUG_OUTPUT)
+    if(ENABLE_CC310)
         set_property(SOURCE src/cc310.c APPEND PROPERTY COMPILE_DEFINITIONS DEBUG_OUTPUT)
     endif()
+endif()
+if(ENABLE_CC310)
+    target_compile_definitions(${TARGET} PRIVATE ENABLE_CC310=1 DX_CC_TEE)
 endif()
 
 # nrf sdk binary libraries

@@ -261,22 +261,44 @@ static void test_mr_bases(void) {
     mbedtls_mpi_free(&x);
 }
 
-static unsigned rsa_calls;
+static unsigned rsa_calls, rsa_pub_calls;
 static enum { RSA_FAIL_BUILD, RSA_OK, RSA_BAD_RESULT, RSA_FAIL_SECOND } rsa_mode;
-static mbedtls_mpi mock_mod, mock_exp;
+static mbedtls_mpi mock_mod, mock_exp, mock_pub_mod, mock_pub_exp;
+CRYSError_t CRYS_RSA_Build_PubKey(CRYS_RSAUserPubKey_t *pub, uint8_t *e, uint16_t el,
+                                  uint8_t *n, uint16_t nl) {
+    ++rsa_pub_calls;
+    if (rsa_mode == RSA_FAIL_BUILD) return 1;
+    assert(cc310_busy && nl <= 256 && el <= E_LENGTH);
+    assert(mbedtls_mpi_read_binary(&mock_pub_mod, n, nl) == 0);
+    assert(mbedtls_mpi_read_binary(&mock_pub_exp, e, el) == 0);
+    return CRYS_OK;
+}
+CRYSError_t CRYS_RSA_PRIM_Encrypt(CRYS_RSAUserPubKey_t *pub, CRYS_RSAPrimeData_t *tmp,
+                                  uint8_t *in, uint16_t len, uint8_t *out) {
+    assert(cc310_busy && len <= 256);
+    mbedtls_mpi base, result;
+    mbedtls_mpi_init(&base);
+    mbedtls_mpi_init(&result);
+    assert(mbedtls_mpi_read_binary(&base, in, len) == 0);
+    assert(mbedtls_mpi_exp_mod(&result, &base, &mock_pub_exp, &mock_pub_mod, NULL) == 0);
+    assert(mbedtls_mpi_write_binary(&result, out, len) == 0);
+    mbedtls_mpi_free(&base);
+    mbedtls_mpi_free(&result);
+    return CRYS_OK;
+}
 CRYSError_t CRYS_RSA_Build_PrivKey(CRYS_RSAUserPrivKey_t *priv, uint8_t *d, uint16_t dl,
                                     uint8_t *e, uint16_t el, uint8_t *n, uint16_t nl) {
     ++rsa_calls;
     if (rsa_mode == RSA_FAIL_BUILD) return 1;
-    assert(cc310_busy && nl == 256 && dl <= nl && el == 3);
-    assert(!memcmp(n, rsa_calls == 1 ? kat_key.p : kat_key.q, nl));
+    assert(cc310_busy && (nl == 128 || nl == 256) && dl <= nl && el == 3);
+    if (nl == 256) assert(!memcmp(n, rsa_calls == 1 ? kat_key.p : kat_key.q, nl));
     assert(mbedtls_mpi_read_binary(&mock_mod, n, nl) == 0);
     assert(mbedtls_mpi_read_binary(&mock_exp, d, dl) == 0);
     return CRYS_OK;
 }
 CRYSError_t CRYS_RSA_PRIM_Decrypt(CRYS_RSAUserPrivKey_t *priv, CRYS_RSAPrimeData_t *tmp,
                                  uint8_t *in, uint16_t len, uint8_t *out) {
-    assert(cc310_busy && len == 256);
+    assert(cc310_busy && (len == 128 || len == 256));
     if (rsa_mode == RSA_FAIL_SECOND && rsa_calls == 2) return 1;
     mbedtls_mpi base, result;
     mbedtls_mpi_init(&base);
@@ -293,22 +315,43 @@ CRYSError_t CRYS_RSA_PRIM_Decrypt(CRYS_RSAUserPrivKey_t *priv, CRYS_RSAPrimeData
 static void test_rsa4096(void) {
     mbedtls_mpi_init(&mock_mod);
     mbedtls_mpi_init(&mock_exp);
+    mbedtls_mpi_init(&mock_pub_mod);
+    mbedtls_mpi_init(&mock_pub_exp);
     rsa_mode = RSA_OK;
-    rsa_calls = 0;
-    assert(cc310_rsa4096_kat() && rsa_calls == 2);
+    rsa_calls = rsa_pub_calls = 0;
+    assert(cc310_rsa4096_kat() && rsa_calls == 2 && rsa_pub_calls == 0);
     rsa_mode = RSA_BAD_RESULT;
     rsa_calls = 0;
     assert(!cc310_rsa4096_kat() && kat_hw_ops == 2 && !kat_sw_ops);
     rsa_mode = RSA_FAIL_SECOND;
     rsa_calls = 0;
     assert(!cc310_rsa4096_kat() && kat_hw_ops == 1 && kat_sw_ops == 1);
-    mbedtls_mpi_free(&mock_mod);
+    mbedtls_mpi_free(&mock_pub_exp);
+    mbedtls_mpi_free(&mock_pub_mod);
     mbedtls_mpi_free(&mock_exp);
+    mbedtls_mpi_free(&mock_mod);
 }
 
 static void test_rsa(void) {
     rsa_key_t key = {0};
     assert(sw_rsa_generate_key(&key, 2048) == 0);
+    // Exercise RSA-2048 hardware private op + hardware CRT verification.
+    mbedtls_mpi_init(&mock_mod);
+    mbedtls_mpi_init(&mock_exp);
+    mbedtls_mpi_init(&mock_pub_mod);
+    mbedtls_mpi_init(&mock_pub_exp);
+    rsa_mode = RSA_OK;
+    rsa_calls = rsa_pub_calls = 0;
+    assert(rsa_check_crt(&key) == 0 && rsa_calls == 2 && rsa_pub_calls == 1);
+    rsa_mode = RSA_BAD_RESULT;
+    rsa_calls = rsa_pub_calls = 0;
+    assert(rsa_check_crt(&key) < 0 && rsa_calls == 2 && rsa_pub_calls == 1);
+    mbedtls_mpi_free(&mock_pub_exp);
+    mbedtls_mpi_free(&mock_pub_mod);
+    mbedtls_mpi_free(&mock_exp);
+    mbedtls_mpi_free(&mock_mod);
+    rsa_mode = RSA_FAIL_BUILD;
+    rsa_calls = rsa_pub_calls = 0;
     assert(rsa_check_crt(&key) == 0 && rsa_calls == 1);
     key.dp[127] ^= 1;
     assert(rsa_check_crt(&key) < 0 && rsa_calls == 1); // rejected before hardware
@@ -336,6 +379,19 @@ int main(void) {
     test_aes(AES_MODE_ECB, AES_OP_DECRYPT);
     test_aes(AES_MODE_CBC, AES_OP_ENCRYPT);
     test_aes(AES_MODE_CBC, AES_OP_DECRYPT);
+    // Verify software AES-192 / AES-256 ECB & CBC in-place roundtrips.
+    {
+        uint8_t k256[32] = {3}, iv[16] = {5}, pt[64], ct[64], dec[64];
+        for (size_t i = 0; i < sizeof(pt); ++i) pt[i] = (uint8_t)(i * 7 + 3);
+        memcpy(ct, pt, sizeof(pt));
+        assert(aes_crypt(AES_MODE_CBC, AES_OP_ENCRYPT, AES_KEY_256, k256, iv, ct, ct, sizeof(ct)) == 0);
+        assert(memcmp(ct, pt, sizeof(pt)) != 0);
+        memcpy(dec, ct, sizeof(ct));
+        assert(aes_crypt(AES_MODE_CBC, AES_OP_DECRYPT, AES_KEY_256, k256, iv, dec, dec, sizeof(dec)) == 0);
+        assert(memcmp(dec, pt, sizeof(pt)) == 0);
+        assert(aes192_enc(pt, ct, k256) == 0 && aes192_dec(ct, dec, k256) == 0 && !memcmp(dec, pt, 16));
+        assert(aes256_enc(pt, ct, k256) == 0 && aes256_dec(ct, dec, k256) == 0 && !memcmp(dec, pt, 16));
+    }
     test_ecdh();
     return 0;
 }

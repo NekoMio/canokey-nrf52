@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <mbedtls/private/aes.h>
 #include <mbedtls/private/bignum.h>
 #include <mbedtls/private/ecdsa.h>
 #include <mbedtls/private/ecp.h>
@@ -23,6 +24,9 @@
 #include <mbedtls/private/sha1.h>
 #include <mbedtls/private/sha256.h>
 #include <mbedtls/private/sha512.h>
+#ifdef NRF52840_XXAA
+#include <nrf.h>
+#endif
 
 #include <psa/crypto.h>
 #ifdef ENABLE_CC310
@@ -992,8 +996,13 @@ static bool cc310_miller_rabin(const mbedtls_mpi *P, size_t pq_len, bool *hw_ok)
         goto cleanup_cc310;
     }
 
-    for (unsigned round = 0; round < RSA_MR_ROUNDS; ++round) {
-        if (mr_sample_base(&X, &P1, base_ram, pq_len) != 0) {
+    // Test deterministic witness a = 2 first to reject almost all composites
+    // without RNG/rejection-sampling overhead, then run RSA_MR_ROUNDS random rounds.
+    for (unsigned round = 0; round <= RSA_MR_ROUNDS; ++round) {
+        if (round == 0) {
+            memset(base_ram, 0, pq_len);
+            base_ram[pq_len - 1] = 2;
+        } else if (mr_sample_base(&X, &P1, base_ram, pq_len) != 0) {
             *hw_ok = false;
             goto cleanup_cc310;
         }
@@ -1335,6 +1344,60 @@ cleanup:
     return ret;
 }
 
+static bool cc310_rsa_pub_verify(const mbedtls_mpi *M, const uint8_t *pub_exp_be, uint16_t pub_exp_len,
+                                 const mbedtls_mpi *N, size_t n_len, const mbedtls_mpi *C, bool *verified) {
+    *verified = false;
+    if (!cc310_ready || cc310_busy || n_len < 64 || n_len > 256 || (n_len % 32) != 0) return false;
+
+    uint8_t mod_ram[256];
+    uint8_t exp_ram[E_LENGTH];
+    uint8_t in_ram[256];
+    uint8_t out_ram[256];
+    uint8_t ref_ram[256];
+
+    size_t exp_off = strip_leading_zeros(pub_exp_be, pub_exp_len);
+    uint16_t eff_exp_len = (uint16_t)(pub_exp_len - exp_off);
+    memcpy(exp_ram, pub_exp_be + exp_off, eff_exp_len);
+
+    if (mbedtls_mpi_write_binary(N, mod_ram, n_len) != 0 ||
+        mbedtls_mpi_write_binary(M, in_ram, n_len) != 0 ||
+        mbedtls_mpi_write_binary(C, ref_ram, n_len) != 0) {
+        goto cleanup;
+    }
+
+    cc310_busy = true;
+    CRYSError_t err = CRYS_RSA_Build_PubKey(&cc310_work.rsa.pub,
+                                            exp_ram, eff_exp_len,
+                                            mod_ram, (uint16_t)n_len);
+    if (err == CRYS_OK) {
+        err = CRYS_RSA_PRIM_Encrypt(&cc310_work.rsa.pub,
+                                    &cc310_work.rsa.tmp.prime,
+                                    in_ram, (uint16_t)n_len, out_ram);
+    }
+    memzero(&cc310_work.rsa, sizeof(cc310_work.rsa));
+    cc310_busy = false;
+
+    if (err == CRYS_OK) {
+        uint8_t diff = 0;
+        for (size_t i = 0; i < n_len; ++i) diff |= (uint8_t)(out_ram[i] ^ ref_ram[i]);
+        *verified = (diff == 0);
+        memzero(mod_ram, sizeof(mod_ram));
+        memzero(exp_ram, sizeof(exp_ram));
+        memzero(in_ram, sizeof(in_ram));
+        memzero(out_ram, sizeof(out_ram));
+        memzero(ref_ram, sizeof(ref_ram));
+        return true;
+    }
+
+cleanup:
+    memzero(mod_ram, sizeof(mod_ram));
+    memzero(exp_ram, sizeof(exp_ram));
+    memzero(in_ram, sizeof(in_ram));
+    memzero(out_ram, sizeof(out_ram));
+    memzero(ref_ram, sizeof(ref_ram));
+    return false;
+}
+
 int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
     if (key == NULL || input == NULL || output == NULL) return -1;
     if (key->nbits == 0 || key->nbits > RSA_N_BIT_MAX || (key->nbits % 16) != 0) return -1;
@@ -1420,10 +1483,14 @@ int rsa_private(const rsa_key_t *key, const uint8_t *input, uint8_t *output) {
 
     /*
      * Mandatory CRT verification (required by rsa.h and protects against
-     * inconsistent CRT imports and Bellcore faults).
+     * inconsistent CRT imports and Bellcore faults). Use CC310 when N <= 2048
+     * bits, falling back to software MPI for RSA-3072/4096 or HW error.
      */
-    if (mbedtls_mpi_exp_mod(&V, &M, &E, &N, NULL) != 0 ||
-        mbedtls_mpi_cmp_mpi(&V, &C) != 0) {
+    bool hw_verified = false;
+    if (cc310_rsa_pub_verify(&M, key->e, E_LENGTH, &N, n_len, &C, &hw_verified)) {
+        if (!hw_verified) goto cleanup;
+    } else if (mbedtls_mpi_exp_mod(&V, &M, &E, &N, NULL) != 0 ||
+               mbedtls_mpi_cmp_mpi(&V, &C) != 0) {
         goto cleanup;
     }
 
@@ -1473,32 +1540,31 @@ bool cc310_rsa4096_kat(void) {
 /* CC310 AES-128 overrides (aes128_enc, aes128_dec, aes_crypt ECB/CBC)        */
 /* ========================================================================== */
 
-static int sw_aes128_ecb(const uint8_t *in, uint8_t *out, const uint8_t *key, psa_key_usage_t usage) {
-    if (psa_crypto_init() != PSA_SUCCESS) return -1;
+static int sw_aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_size,
+                        const uint8_t *key, const uint8_t iv[AES_BLOCK_SIZE],
+                        const uint8_t *in, uint8_t *out, size_t len) {
+    unsigned int keybits = (unsigned int)key_size;
+    int mbed_dir = (operation == AES_OP_ENCRYPT) ? MBEDTLS_AES_ENCRYPT : MBEDTLS_AES_DECRYPT;
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
 
-    psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
-    psa_set_key_type(&attr, PSA_KEY_TYPE_AES);
-    psa_set_key_bits(&attr, 128);
-    psa_set_key_usage_flags(&attr, usage);
-    psa_set_key_algorithm(&attr, PSA_ALG_ECB_NO_PADDING);
+    int err = (operation == AES_OP_ENCRYPT) ? mbedtls_aes_setkey_enc(&ctx, key, keybits)
+                                            : mbedtls_aes_setkey_dec(&ctx, key, keybits);
+    if (err == 0) {
+        if (mode == AES_MODE_CBC) {
+            uint8_t iv_buf[AES_BLOCK_SIZE];
+            memcpy(iv_buf, iv, sizeof(iv_buf));
+            err = mbedtls_aes_crypt_cbc(&ctx, mbed_dir, len, iv_buf, in, out);
+            memzero(iv_buf, sizeof(iv_buf));
+        } else {
+            for (size_t off = 0; off < len && err == 0; off += AES_BLOCK_SIZE) {
+                err = mbedtls_aes_crypt_ecb(&ctx, mbed_dir, in + off, out + off);
+            }
+        }
+    }
 
-    psa_key_id_t key_id;
-    if (psa_import_key(&attr, key, 16, &key_id) != PSA_SUCCESS) return -1;
-
-    size_t out_len = 0;
-    psa_status_t status = (usage == PSA_KEY_USAGE_ENCRYPT)
-                              ? psa_cipher_encrypt(key_id, PSA_ALG_ECB_NO_PADDING, in, 16, out, 16, &out_len)
-                              : psa_cipher_decrypt(key_id, PSA_ALG_ECB_NO_PADDING, in, 16, out, 16, &out_len);
-    psa_destroy_key(key_id);
-    return (status == PSA_SUCCESS && out_len == 16) ? 0 : -1;
-}
-
-static int sw_aes128_enc(const uint8_t *in, uint8_t *out, const uint8_t *key) {
-    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_ENCRYPT);
-}
-
-static int sw_aes128_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
-    return sw_aes128_ecb(in, out, key, PSA_KEY_USAGE_DECRYPT);
+    mbedtls_aes_free(&ctx);
+    return err == 0 ? 0 : -1;
 }
 
 // Return only bytes already committed to out. For CBC, resume_iv tracks the
@@ -1568,18 +1634,31 @@ int aes128_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
     return aes_crypt(AES_MODE_ECB, AES_OP_DECRYPT, AES_KEY_128, key, NULL, in, out, AES_BLOCK_SIZE);
 }
 
+int aes192_enc(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    return aes_crypt(AES_MODE_ECB, AES_OP_ENCRYPT, AES_KEY_192, key, NULL, in, out, AES_BLOCK_SIZE);
+}
+
+int aes192_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    return aes_crypt(AES_MODE_ECB, AES_OP_DECRYPT, AES_KEY_192, key, NULL, in, out, AES_BLOCK_SIZE);
+}
+
+int aes256_enc(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    return aes_crypt(AES_MODE_ECB, AES_OP_ENCRYPT, AES_KEY_256, key, NULL, in, out, AES_BLOCK_SIZE);
+}
+
+int aes256_dec(const uint8_t *in, uint8_t *out, const uint8_t *key) {
+    return aes_crypt(AES_MODE_ECB, AES_OP_DECRYPT, AES_KEY_256, key, NULL, in, out, AES_BLOCK_SIZE);
+}
+
 int aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_size,
               const uint8_t *key, const uint8_t iv[AES_BLOCK_SIZE], const uint8_t *in,
               uint8_t *out, size_t len) {
-    enum BLOCK_CIPHER_MODE block_mode;
     SaSiAesOperationMode_t cc_mode;
     switch (mode) {
     case AES_MODE_ECB:
-        block_mode = ECB;
         cc_mode = SASI_AES_MODE_ECB;
         break;
     case AES_MODE_CBC:
-        block_mode = CBC;
         cc_mode = SASI_AES_MODE_CBC;
         break;
     default:
@@ -1609,37 +1688,7 @@ int aes_crypt(aes_mode_t mode, aes_operation_t operation, aes_key_size_t key_siz
         len -= done;
     }
 
-    int (*encrypt)(const uint8_t *in, uint8_t *out, const uint8_t *key);
-    int (*decrypt)(const uint8_t *in, uint8_t *out, const uint8_t *key);
-    switch (key_size) {
-    case AES_KEY_128:
-        encrypt = sw_aes128_enc;
-        decrypt = sw_aes128_dec;
-        break;
-    case AES_KEY_192:
-        encrypt = aes192_enc;
-        decrypt = aes192_dec;
-        break;
-    case AES_KEY_256:
-        encrypt = aes256_enc;
-        decrypt = aes256_dec;
-        break;
-    default:
-        return -1;
-    }
-
-    block_cipher_config cfg = {
-        .mode = block_mode,
-        .in = in,
-        .in_size = len,
-        .out = out,
-        .iv = iv,
-        .key = key,
-        .block_size = AES_BLOCK_SIZE,
-        .encrypt = encrypt,
-        .decrypt = decrypt,
-    };
-    int ret = operation == AES_OP_ENCRYPT ? block_cipher_enc(&cfg) : block_cipher_dec(&cfg);
+    int ret = sw_aes_crypt(mode, operation, key_size, key, iv, in, out, len);
     memzero(resume_iv, sizeof(resume_iv));
     return ret;
 }
@@ -1671,7 +1720,13 @@ _Static_assert(alignof(cc310_hash_ctx_t) <= alignof(sha256_ctx_t), "SHA-256 cont
 /* The upstream SHA API is void. If even the software backend fails, never
  * let a caller sign or authenticate with a fabricated or partial digest. */
 static void hash_check(int status) {
-    if (status != 0) abort();
+    if (status != 0) {
+#ifdef NRF52840_XXAA
+        NVIC_SystemReset();
+#else
+        abort();
+#endif
+    }
 }
 
 static void hash_start_stream(cc310_hash_ctx_t *h) {
