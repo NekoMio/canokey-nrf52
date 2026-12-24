@@ -8,12 +8,19 @@
 #include <nrf_nvmc.h>
 #include <nrfx_nvmc.h>
 #include <platform-config.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 alignas(4096) uint8_t _lfs_begin[256 * 1024];
 static unsigned mutations;
 static unsigned erases[64];
+static unsigned partial_erase_slices;
+static uintptr_t partial_addr;
+static uint32_t partial_duration, partial_elapsed;
+static bool power_cut_armed;
+static unsigned power_cut_at_slice;
+static jmp_buf power_cut_jmp;
 static const char *read_fault;
 int __real_get_file_size(const char *path);
 int __wrap_get_file_size(const char *path) {
@@ -35,6 +42,40 @@ int nrfx_nvmc_page_erase(uintptr_t address) {
     memset((void *)address, 0xff, 4096);
     ++mutations;
     return NRFX_SUCCESS;
+}
+
+int nrfx_nvmc_page_partial_erase_init(uintptr_t address, uint32_t duration_ms) {
+    assert(address % 4096 == 0 && address >= (uintptr_t)_lfs_begin);
+    assert(address + 4096 <= (uintptr_t)_lfs_begin + sizeof(_lfs_begin));
+    assert(duration_ms == 4u);
+    partial_addr = address;
+    partial_duration = duration_ms;
+    partial_elapsed = 0;
+    partial_erase_slices = 0;
+    return NRFX_SUCCESS;
+}
+
+bool nrfx_nvmc_page_partial_erase_continue(void) {
+    assert(partial_addr >= (uintptr_t)_lfs_begin && partial_addr + 4096 <= (uintptr_t)_lfs_begin + sizeof(_lfs_begin));
+    ++partial_erase_slices;
+    partial_elapsed += partial_duration;
+    ++mutations;
+    if (power_cut_armed && partial_erase_slices == power_cut_at_slice) {
+        // Simulate abrupt power loss mid-partial-erase: part of the target page
+        // has drifted toward 0xFF/indeterminate bits, leaving a half-erased block.
+        uint8_t *page = (uint8_t *)partial_addr;
+        for (size_t i = 0; i < 4096; ++i) {
+            if ((i % 22u) < partial_erase_slices) page[i] |= 0xAAu;
+            if ((i % 7u) == 0u) page[i] = 0xffu;
+        }
+        power_cut_armed = false;
+        longjmp(power_cut_jmp, 1);
+    }
+    if (partial_elapsed < 85u) return false;
+    ++erases[(partial_addr - (uintptr_t)_lfs_begin) / 4096];
+    memset((void *)partial_addr, 0xff, 4096);
+    partial_addr = 0;
+    return true;
 }
 
 static void install(void) {
@@ -152,6 +193,54 @@ static void test_counter_wear(void) {
     assert(pages > 2);
 }
 
+// Simulate sudden power loss at early, middle and late 4 ms partial-erase
+// slices during LittleFS metadata compaction, then verify clean remount and
+// zero credential/config loss.
+static void test_partial_erase_power_loss(void) {
+    uint8_t key_before[32], key_after[32], serial_before[4], serial_after[4];
+    uint32_t start_counter = 0, counter = 0;
+    assert(read_attr("ctap_cert", 4, key_before, sizeof(key_before)) == sizeof(key_before));
+    assert(read_attr("ctap_cert", 1, &start_counter, sizeof(start_counter)) == sizeof(start_counter));
+    assert(admin_platform_serial_read(serial_before) == 0);
+
+    const unsigned cut_slices[] = {1u, 10u, 21u};
+    for (size_t c = 0; c < sizeof(cut_slices) / sizeof(cut_slices[0]); ++c) {
+        uint32_t before = 0;
+        assert(read_attr("ctap_cert", 1, &before, sizeof(before)) == sizeof(before));
+        power_cut_at_slice = cut_slices[c];
+        power_cut_armed = true;
+
+        bool cut_triggered = false;
+        if (setjmp(power_cut_jmp) == 0) {
+            // Drive updates until LittleFS triggers a metadata page erase.
+            for (unsigned i = 0; i < 4000; ++i) {
+                assert(increase_counter(&counter) == 0);
+            }
+        } else {
+            cut_triggered = true;
+        }
+        assert(cut_triggered);
+
+        // Reboot: existing volume must remount read-only with zero startup mutations.
+        mutations = 0;
+        assert(littlefs_init() == 0);
+        install();
+        assert(mutations == 0);
+
+        assert(get_file_size("ctap_cert") == 635);
+        assert(read_attr("ctap_cert", 4, key_after, sizeof(key_after)) == sizeof(key_after));
+        assert(memcmp(key_before, key_after, sizeof(key_after)) == 0);
+        assert(admin_platform_serial_read(serial_after) == 0);
+        assert(memcmp(serial_before, serial_after, sizeof(serial_after)) == 0);
+        assert(read_attr("ctap_cert", 1, &counter, sizeof(counter)) == sizeof(counter));
+        assert(counter >= before && counter >= start_counter);
+
+        // Subsequent writes must recover cleanly after the aborted erase.
+        uint32_t next = 0;
+        assert(increase_counter(&next) == 0 && next == counter + 1);
+    }
+}
+
 int main(int argc, char **argv) {
     // Optional compatibility check against a provisioned simulator image from
     // the preceding release. Never write to the source image.
@@ -202,6 +291,7 @@ int main(int argc, char **argv) {
     assert(read_attr("ctap_cert", 4, restored, sizeof(restored)) == sizeof(restored));
     assert(!memcmp(key, restored, sizeof(key)));
     test_damaged_applets();
+    test_partial_erase_power_loss();
     if (getenv("CANOKEY_TEST_WEAR")) test_counter_wear();
 
 #ifdef CANOKEY_DAILY_TOUCHLESS

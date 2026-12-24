@@ -393,5 +393,20 @@ int main(void) {
         assert(aes256_enc(pt, ct, k256) == 0 && aes256_dec(ct, dec, k256) == 0 && !memcmp(dec, pt, 16));
     }
     test_ecdh();
+    // Verify trimmed PSA config still provides SHA-384 for CTAP2 ES384 under ENABLE_CC310=1.
+    {
+        static const uint8_t sha384_abc[48] = {
+            0xcb, 0x00, 0x75, 0x3f, 0x45, 0xa3, 0x5e, 0x8b, 0xb5, 0xa0, 0x3d, 0x69,
+            0x9a, 0xc6, 0x50, 0x07, 0x27, 0x2c, 0x32, 0xab, 0x0e, 0xde, 0xd1, 0x63,
+            0x1a, 0x8b, 0x60, 0x5a, 0x43, 0xff, 0x5b, 0xed, 0x80, 0x86, 0x07, 0x2b,
+            0xa1, 0xe7, 0xcc, 0x23, 0x58, 0xba, 0xec, 0xa1, 0x34, 0xc8, 0x25, 0xa7,
+        };
+        uint8_t digest[48] = {0};
+        size_t hash_len = 0;
+        assert(psa_crypto_init() == PSA_SUCCESS);
+        assert(psa_hash_compute(PSA_ALG_SHA_384, (const uint8_t *)"abc", 3,
+                                digest, sizeof(digest), &hash_len) == PSA_SUCCESS);
+        assert(hash_len == sizeof(sha384_abc) && memcmp(digest, sha384_abc, sizeof(sha384_abc)) == 0);
+    }
     return 0;
 }
